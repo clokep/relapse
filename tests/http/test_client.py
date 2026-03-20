@@ -12,239 +12,122 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+from collections.abc import AsyncIterator, Awaitable
 from io import BytesIO
-from unittest.mock import Mock
+from ipaddress import IPv4Address, IPv6Address
 
+import httpx
 from netaddr import IPSet
 
-from twisted.internet.defer import Deferred
-from twisted.internet.error import DNSLookupError
-from twisted.internet.testing import AccumulatingProtocol
-from twisted.python.failure import Failure
-from twisted.web.client import Agent, ResponseDone
-from twisted.web.iweb import UNKNOWN_LENGTH
-
-from relapse.api.errors import RelapseError
 from relapse.http.client import (
-    BlocklistingAgentWrapper,
-    BlocklistingReactorWrapper,
+    BlocklistValidator,
     BodyExceededMaxSize,
-    _DiscardBodyWithMaxSizeProtocol,
     read_body_with_max_size,
 )
 
-from tests.server import FakeTransport, get_clock
 from tests.unittest import TestCase
 
 
 class ReadBodyWithMaxSizeTests(TestCase):
     def _build_response(
-        self, length: int | str = UNKNOWN_LENGTH
-    ) -> tuple[BytesIO, "Deferred[int]", _DiscardBodyWithMaxSizeProtocol]:
+        self, content: list[bytes], length: int | None = None
+    ) -> tuple[BytesIO, Awaitable[int]]:
         """Start reading the body, returns the response, result and proto"""
-        response = Mock(length=length)
+        headers = {}
+        if length is not None:
+            headers["Content-Length"] = str(length)
+
+        async def stream() -> AsyncIterator[bytes]:
+            while content:
+                yield content.pop(0)
+
+        response = httpx.Response(status_code=200, headers=headers, content=stream())
         result = BytesIO()
-        deferred = read_body_with_max_size(response, result, 6)
+        awaitable = read_body_with_max_size(response, result, 6)
 
-        # Fish the protocol out of the response.
-        protocol = response.deliverBody.call_args[0][0]
-        protocol.transport = Mock()
+        return result, awaitable
 
-        return result, deferred, protocol
-
-    def _assert_error(
-        self, deferred: "Deferred[int]", protocol: _DiscardBodyWithMaxSizeProtocol
-    ) -> None:
-        """Ensure that the expected error is received."""
-        assert isinstance(deferred.result, Failure)
-        self.assertIsInstance(deferred.result.value, BodyExceededMaxSize)
-        assert protocol.transport is not None
-        # type-ignore: presumably abortConnection has been replaced with a Mock.
-        protocol.transport.abortConnection.assert_called_once()  # type: ignore[attr-defined]
-
-    def _cleanup_error(self, deferred: "Deferred[int]") -> None:
-        """Ensure that the error in the Deferred is handled gracefully."""
-        called = [False]
-
-        def errback(f: Failure) -> None:
-            called[0] = True
-
-        deferred.addErrback(errback)
-        self.assertTrue(called[0])
-
-    def test_no_error(self) -> None:
+    async def test_no_error(self) -> None:
         """A response that is NOT too large."""
-        result, deferred, protocol = self._build_response()
-
-        # Start sending data.
-        protocol.dataReceived(b"12345")
-        # Close the connection.
-        protocol.connectionLost(Failure(ResponseDone()))
+        result, awaitable = self._build_response([b"12345"])
+        length = await awaitable
 
         self.assertEqual(result.getvalue(), b"12345")
-        self.assertEqual(deferred.result, 5)
+        self.assertEqual(length, 5)
 
-    def test_too_large(self) -> None:
-        """A response which is too large raises an exception."""
-        result, deferred, protocol = self._build_response()
+    async def test_multiple(self) -> None:
+        """Data should be accumulated through multiple packets."""
+        result, awaitable = self._build_response([b"12", b"34"])
 
-        # Start sending data.
-        protocol.dataReceived(b"1234567890")
-
-        self.assertEqual(result.getvalue(), b"1234567890")
-        self._assert_error(deferred, protocol)
-        self._cleanup_error(deferred)
-
-    def test_multiple_packets(self) -> None:
-        """Data should be accumulated through mutliple packets."""
-        result, deferred, protocol = self._build_response()
-
-        # Start sending data.
-        protocol.dataReceived(b"12")
-        protocol.dataReceived(b"34")
-        # Close the connection.
-        protocol.connectionLost(Failure(ResponseDone()))
+        length = await awaitable
 
         self.assertEqual(result.getvalue(), b"1234")
-        self.assertEqual(deferred.result, 4)
+        self.assertEqual(length, 4)
 
-    def test_additional_data(self) -> None:
-        """A connection can receive data after being closed."""
-        result, deferred, protocol = self._build_response()
+    async def test_too_large(self) -> None:
+        """A response which is too large raises an exception."""
+        result, awaitable = self._build_response([b"1234567890"])
 
-        # Start sending data.
-        protocol.dataReceived(b"1234567890")
-        self._assert_error(deferred, protocol)
-
-        # More data might have come in.
-        protocol.dataReceived(b"1234567890")
-
-        self.assertEqual(result.getvalue(), b"1234567890")
-        self._assert_error(deferred, protocol)
-        self._cleanup_error(deferred)
-
-    def test_content_length(self) -> None:
-        """The body shouldn't be read (at all) if the Content-Length header is too large."""
-        result, deferred, protocol = self._build_response(length=10)
-
-        # Deferred shouldn't be called yet.
-        self.assertFalse(deferred.called)
-
-        # Start sending data.
-        protocol.dataReceived(b"12345")
-        self._assert_error(deferred, protocol)
-        self._cleanup_error(deferred)
+        with self.assertRaises(BodyExceededMaxSize):
+            await awaitable
 
         # The data is never consumed.
-        self.assertEqual(result.getvalue(), b"")
+        self.assertEqual(b"", result.getvalue())
+
+    async def test_multiple_too_large(self) -> None:
+        """Data should be accumulated through multiple packets and fail if too large."""
+        result, awaitable = self._build_response([b"12", b"34", b"56", b"78"])
+
+        with self.assertRaises(BodyExceededMaxSize):
+            await awaitable
+
+        # The data was partially read.
+        self.assertEqual(result.getvalue(), b"123456")
+
+    async def test_content_length(self) -> None:
+        """The body shouldn't be read (at all) if the Content-Length header is too large."""
+        result, awaitable = self._build_response([b"12345"], length=10)
+
+        with self.assertRaises(BodyExceededMaxSize):
+            await awaitable
+
+        # The data is never consumed.
+        self.assertEqual(b"", result.getvalue())
 
 
-class BlocklistingAgentTest(TestCase):
+class BlocklistValidatorTest(TestCase):
     def setUp(self) -> None:
-        self.reactor, self.clock = get_clock()
-
-        self.safe_domain, self.safe_ip = b"safe.test", b"1.2.3.4"
-        self.unsafe_domain, self.unsafe_ip = b"danger.test", b"5.6.7.8"
-        self.allowed_domain, self.allowed_ip = b"allowed.test", b"5.1.1.1"
-
-        # Configure the reactor's DNS resolver.
-        for domain, ip in (
-            (self.safe_domain, self.safe_ip),
-            (self.unsafe_domain, self.unsafe_ip),
-            (self.allowed_domain, self.allowed_ip),
-        ):
-            self.reactor.lookups[domain.decode()] = ip.decode()
-            self.reactor.lookups[ip.decode()] = ip.decode()
-
-        self.ip_allowlist = IPSet([self.allowed_ip.decode()])
-        self.ip_blocklist = IPSet(["5.0.0.0/8"])
-
-    async def test_reactor(self) -> None:
-        """Apply the blocklisting reactor and ensure it properly blocks connections to particular domains and IPs."""
-        agent = Agent(
-            BlocklistingReactorWrapper(
-                self.reactor,
-                ip_allowlist=self.ip_allowlist,
-                ip_blocklist=self.ip_blocklist,
+        self.validator = BlocklistValidator(
+            ip_allowlist=IPSet(("1.1.1.1",)),
+            ip_blocklist=IPSet(
+                (
+                    "192.168.1.1",
+                    "1.0.0.0/8",
+                    "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                    "2001:800::/21",
+                )
             ),
         )
 
-        # The unsafe domains and IPs should be rejected.
-        for domain in (self.unsafe_domain, self.unsafe_ip):
-            with self.assertRaises(DNSLookupError):
-                await agent.request(b"GET", b"http://" + domain)
-
-        # The safe domains IPs should be accepted.
-        for domain in (
-            self.safe_domain,
-            self.allowed_domain,
-            self.safe_ip,
-            self.allowed_ip,
-        ):
-            d = agent.request(b"GET", b"http://" + domain)
-
-            # Grab the latest TCP connection.
-            (
-                host,
-                port,
-                client_factory,
-                _timeout,
-                _bindAddress,
-            ) = self.reactor.tcpClients[-1]
-
-            # Make the connection and pump data through it.
-            client = client_factory.buildProtocol(None)
-            assert client is not None
-            server = AccumulatingProtocol()
-            server.makeConnection(FakeTransport(client, self.reactor))
-            client.makeConnection(FakeTransport(server, self.reactor))
-            client.dataReceived(
-                b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nContent-Type: text/html\r\n\r\n"
-            )
-
-            response = await d
-            self.assertEqual(response.code, 200)
-
-    async def test_agent(self) -> None:
-        """Apply the blocklisting agent and ensure it properly blocks connections to particular IPs."""
-        agent = BlocklistingAgentWrapper(
-            Agent(self.reactor),
-            ip_blocklist=self.ip_blocklist,
-            ip_allowlist=self.ip_allowlist,
+    def test_blocked_ip_specific(self) -> None:
+        self.assertFalse(
+            self.validator.validate_ip("", IPv4Address("192.168.1.1"), 1000)
         )
 
-        # The unsafe IPs should be rejected.
-        with self.assertRaises(RelapseError):
-            await agent.request(b"GET", b"http://" + self.unsafe_ip)
+    def test_blocked_ip_range(self) -> None:
+        self.assertFalse(self.validator.validate_ip("", IPv4Address("1.1.1.2"), 1000))
 
-        # The safe and unsafe domains and safe IPs should be accepted.
-        for domain in (
-            self.safe_domain,
-            self.unsafe_domain,
-            self.allowed_domain,
-            self.safe_ip,
-            self.allowed_ip,
-        ):
-            d = agent.request(b"GET", b"http://" + domain)
+    def test_blocked_ip_range_whitelisted_ip(self) -> None:
+        self.assertTrue(self.validator.validate_ip("", IPv4Address("1.1.1.1"), 1000))
 
-            # Grab the latest TCP connection.
-            (
-                host,
-                port,
-                client_factory,
-                _timeout,
-                _bindAddress,
-            ) = self.reactor.tcpClients[-1]
-
-            # Make the connection and pump data through it.
-            client = client_factory.buildProtocol(None)
-            assert client is not None
-            server = AccumulatingProtocol()
-            server.makeConnection(FakeTransport(client, self.reactor))
-            client.makeConnection(FakeTransport(server, self.reactor))
-            client.dataReceived(
-                b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nContent-Type: text/html\r\n\r\n"
+    def test_blocked_ipv6_specific(self) -> None:
+        self.assertFalse(
+            self.validator.validate_ip(
+                "", IPv6Address("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), 1000
             )
+        )
 
-            response = await d
-            self.assertEqual(response.code, 200)
+    def test_blocked_ipv6_range(self) -> None:
+        self.assertFalse(
+            self.validator.validate_ip("", IPv6Address("2001:800::1"), 1000)
+        )

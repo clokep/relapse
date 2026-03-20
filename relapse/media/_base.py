@@ -16,11 +16,13 @@
 import logging
 import os
 import urllib
+import urllib.parse
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Generator
 from types import TracebackType
 
 import attr
+import httpx
 
 from twisted.internet.interfaces import IConsumer
 from twisted.protocols.basic import FileSender
@@ -30,7 +32,6 @@ from relapse.api.errors import NotFoundError
 from relapse.http.server import finish_request
 from relapse.http.site import RelapseRequest
 from relapse.logging.context import make_deferred_yieldable
-from relapse.util.stringutils import is_ascii
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +372,7 @@ class FileInfo:
         return self.thumbnail.length
 
 
-def get_filename_from_headers(headers: dict[bytes, list[bytes]]) -> str | None:
+def get_filename_from_headers(headers: httpx.Headers) -> str | None:
     """
     Get the filename of the downloaded file by inspecting the
     Content-Disposition HTTP header.
@@ -382,44 +383,42 @@ def get_filename_from_headers(headers: dict[bytes, list[bytes]]) -> str | None:
     Returns:
         The filename, or None.
     """
-    content_disposition = headers.get(b"Content-Disposition", [b""])
+    content_disposition = headers.get("Content-Disposition", "")
 
     # No header, bail out.
-    if not content_disposition[0]:
+    if not content_disposition:
         return None
 
-    _, params = _parse_header(content_disposition[0])
+    _, params = _parse_header(content_disposition)
 
     upload_name = None
 
     # First check if there is a valid UTF-8 filename
-    upload_name_utf8 = params.get(b"filename*", None)
+    upload_name_utf8 = params.get("filename*", None)
     if upload_name_utf8:
-        if upload_name_utf8.lower().startswith(b"utf-8''"):
+        if upload_name_utf8.lower().startswith("utf-8''"):
             upload_name_utf8 = upload_name_utf8[7:]
             # We have a filename*= section. This MUST be ASCII, and any UTF-8
             # bytes are %-quoted.
             try:
                 # Once it is decoded, we can then unquote the %-encoded
                 # parts strictly into a unicode string.
-                upload_name = urllib.parse.unquote(
-                    upload_name_utf8.decode("ascii"), errors="strict"
-                )
+                upload_name = urllib.parse.unquote(upload_name_utf8, errors="strict")
             except UnicodeDecodeError:
                 # Incorrect UTF-8.
                 pass
 
     # If there isn't check for an ascii name.
     if not upload_name:
-        upload_name_ascii = params.get(b"filename", None)
-        if upload_name_ascii and is_ascii(upload_name_ascii):
-            upload_name = upload_name_ascii.decode("ascii")
+        upload_name_ascii = params.get("filename", None)
+        if upload_name_ascii:
+            upload_name = upload_name_ascii
 
     # This may be None here, indicating we did not find a matching name.
     return upload_name
 
 
-def _parse_header(line: bytes) -> tuple[bytes, dict[bytes, bytes]]:
+def _parse_header(line: str) -> tuple[str, dict[str, str]]:
     """Parse a Content-type like header.
 
     Cargo-culted from `cgi`, but works on bytes rather than strings.
@@ -430,25 +429,25 @@ def _parse_header(line: bytes) -> tuple[bytes, dict[bytes, bytes]]:
     Returns:
         The main content-type, followed by the parameter dictionary
     """
-    parts = _parseparam(b";" + line)
+    parts = _parseparam(";" + line)
     key = next(parts)
     pdict = {}
     for p in parts:
-        i = p.find(b"=")
+        i = p.find("=")
         if i >= 0:
             name = p[:i].strip().lower()
             value = p[i + 1 :].strip()
 
             # strip double-quotes
-            if len(value) >= 2 and value[0:1] == value[-1:] == b'"':
+            if len(value) >= 2 and value[0:1] == value[-1:] == '"':
                 value = value[1:-1]
-                value = value.replace(b"\\\\", b"\\").replace(b'\\"', b'"')
+                value = value.replace("\\\\", "\\").replace('\\"', '"')
             pdict[name] = value
 
     return key, pdict
 
 
-def _parseparam(s: bytes) -> Generator[bytes, None, None]:
+def _parseparam(s: str) -> Generator[str, None, None]:
     """Generator which splits the input on ;, respecting double-quoted sequences
 
     Cargo-culted from `cgi`, but works on bytes rather than strings.
@@ -459,16 +458,16 @@ def _parseparam(s: bytes) -> Generator[bytes, None, None]:
     Returns:
         The split input
     """
-    while s[:1] == b";":
+    while s[:1] == ";":
         s = s[1:]
 
         # look for the next ;
-        end = s.find(b";")
+        end = s.find(";")
 
         # if there is an odd number of " marks between here and the next ;, skip to the
         # next ; instead
-        while end > 0 and (s.count(b'"', 0, end) - s.count(b'\\"', 0, end)) % 2:
-            end = s.find(b";", end + 1)
+        while end > 0 and (s.count('"', 0, end) - s.count('\\"', 0, end)) % 2:
+            end = s.find(";", end + 1)
 
         if end < 0:
             end = len(s)

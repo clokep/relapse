@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pymacaroons
 
 from twisted.internet.testing import MemoryReactor
@@ -29,7 +30,6 @@ from relapse.util import Clock
 from relapse.util.macaroons import get_value_from_macaroon
 from relapse.util.stringutils import random_string
 
-from tests.test_utils import FakeResponse
 from tests.test_utils.oidc import FakeAuthorizationGrant, FakeOidcServer
 from tests.unittest import HomeserverTestCase, override_config
 
@@ -712,8 +712,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         }
 
         self.fake_server.post_token_handler.side_effect = None
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            payload=token
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=200, json=token
         )
         code = "code"
         ret = self.get_success(self.provider._exchange_code(code, code_verifier=""))
@@ -723,7 +723,7 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(kwargs["method"], "POST")
         self.assertEqual(kwargs["uri"], self.fake_server.token_endpoint)
 
-        args = parse_qs(kwargs["data"].decode("utf-8"))
+        args = parse_qs(kwargs["content"].decode("utf-8"))
         self.assertEqual(args["grant_type"], ["authorization_code"])
         self.assertEqual(args["code"], [code])
         self.assertEqual(args["client_id"], [CLIENT_ID])
@@ -741,7 +741,7 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(kwargs["method"], "POST")
         self.assertEqual(kwargs["uri"], self.fake_server.token_endpoint)
 
-        args = parse_qs(kwargs["data"].decode("utf-8"))
+        args = parse_qs(kwargs["content"].decode("utf-8"))
         self.assertEqual(args["grant_type"], ["authorization_code"])
         self.assertEqual(args["code"], [code])
         self.assertEqual(args["client_id"], [CLIENT_ID])
@@ -750,8 +750,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(args["code_verifier"], [code_verifier])
 
         # Test error handling
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            code=400, payload={"error": "foo", "error_description": "bar"}
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=400, json={"error": "foo", "error_description": "bar"}
         )
         from relapse.handlers.oidc import OidcError
 
@@ -762,8 +762,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(exc.value.error_description, "bar")
 
         # Internal server error with no JSON body
-        self.fake_server.post_token_handler.return_value = FakeResponse(
-            code=500, body=b"Not JSON"
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=500, content=b"Not JSON"
         )
         exc = self.get_failure(
             self.provider._exchange_code(code, code_verifier=""), OidcError
@@ -771,8 +771,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(exc.value.error, "server_error")
 
         # Internal server error with JSON body
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            code=500, payload={"error": "internal_server_error"}
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=500, json={"error": "internal_server_error"}
         )
 
         exc = self.get_failure(
@@ -781,8 +781,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(exc.value.error, "internal_server_error")
 
         # 4xx error without "error" field
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            code=400, payload={}
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=400, json={}
         )
         exc = self.get_failure(
             self.provider._exchange_code(code, code_verifier=""), OidcError
@@ -790,8 +790,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(exc.value.error, "server_error")
 
         # 2xx error with "error" field
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            code=200, payload={"error": "some_error"}
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=200, json={"error": "some_error"}
         )
         exc = self.get_failure(
             self.provider._exchange_code(code, code_verifier=""), OidcError
@@ -826,8 +826,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         }
 
         self.fake_server.post_token_handler.side_effect = None
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            payload=token
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=200, json=token
         )
         code = "code"
 
@@ -846,7 +846,7 @@ class OidcHandlerTestCase(HomeserverTestCase):
 
         # the client secret provided to the should be a jwt which can be checked with
         # the public key
-        args = parse_qs(kwargs["data"].decode("utf-8"))
+        args = parse_qs(kwargs["content"].decode("utf-8"))
         secret = args["client_secret"][0]
         with open(_public_key_file_path()) as f:
             key = f.read()
@@ -885,8 +885,8 @@ class OidcHandlerTestCase(HomeserverTestCase):
         }
 
         self.fake_server.post_token_handler.side_effect = None
-        self.fake_server.post_token_handler.return_value = FakeResponse.json(
-            payload=token
+        self.fake_server.post_token_handler.return_value = httpx.Response(
+            status_code=200, json=token
         )
         code = "code"
         ret = self.get_success(self.provider._exchange_code(code, code_verifier=""))
@@ -899,7 +899,7 @@ class OidcHandlerTestCase(HomeserverTestCase):
         self.assertEqual(kwargs["uri"], self.fake_server.token_endpoint)
 
         # check the POSTed data
-        args = parse_qs(kwargs["data"].decode("utf-8"))
+        args = parse_qs(kwargs["content"].decode("utf-8"))
         self.assertEqual(args["grant_type"], ["authorization_code"])
         self.assertEqual(args["code"], [code])
         self.assertEqual(args["client_id"], [CLIENT_ID])

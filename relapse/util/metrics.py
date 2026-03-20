@@ -16,10 +16,12 @@ import logging
 from collections.abc import Awaitable, Callable, Generator
 from functools import wraps
 from types import TracebackType
-from typing import Concatenate, TypeVar
+from typing import Concatenate, TypeVar, cast
 
 from prometheus_client import CollectorRegistry, Counter, Metric
 from typing_extensions import ParamSpec, Protocol
+
+from twisted.internet.interfaces import IReactorTime
 
 from relapse.logging.context import (
     ContextResourceUsage,
@@ -123,13 +125,17 @@ class Measure:
         "start",
     ]
 
-    def __init__(self, clock: Clock, name: str) -> None:
+    def __init__(self, clock: Clock | None, name: str) -> None:
         """
         Args:
             clock: An object with a "time()" method, which returns the current
                 time in seconds.
             name: The name of the metric to report.
         """
+        if clock is None:
+            from twisted.internet import reactor
+
+            clock = Clock(cast(IReactorTime, reactor))
         self.clock = clock
         self.name = name
         curr_context = current_context()

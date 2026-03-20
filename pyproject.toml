@@ -132,7 +132,9 @@ dependencies = [
     "Twisted[tls]>=22.8.0",
     # Zope.interface 6.2 adds support for the pipe operator for unions.
     "zope_interface>=6.2",
-    "treq>=21.1.0",
+    "httpx[socks]>=0.28.1",
+    "httpx-secure>=1.2.0",
+    "truststore>=0.10.4",
     # A version that is compatible with cryptography 44.x.
     "pyOpenSSL>=24.3.0",
     "PyYAML>=6.0",
@@ -223,7 +225,7 @@ jwt = ["authlib>=0.15.1"]
 redis = ["txredisapi>=1.4.7", "hiredis"]
 # Required to use experimental `caches.track_memory_usage` config option.
 cache-memory = ["pympler<1.1"]
-test = ["parameterized>=0.7.4", "idna>=3.10"]
+test = ["parameterized>=0.7.4", "idna>=3.10", "respx>=0.22.0"]
 
 # The duplication here is awful. I hate hate hate hate hate it. However, for now I want
 # to ensure you can still `pip install matrix-relapse[all]` like today. Two motivations:

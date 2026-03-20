@@ -27,7 +27,7 @@ from relapse.api.urls import (
     FEDERATION_V2_PREFIX,
 )
 from relapse.events import EventBase, make_event_from_dict
-from relapse.http.matrixfederationclient import ByteParser
+from relapse.http.federation_client import ByteParser
 from relapse.types import JsonDict
 from relapse.util import ExceptionBundle
 

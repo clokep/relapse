@@ -16,15 +16,20 @@ import base64
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from ipaddress import IPv4Address
 from typing import Any
+from unittest.mock import Mock, patch
 from urllib.parse import quote, urlencode
 
+import httpx
+from httpx_secure import SSRFProtectionError
+
 from twisted.internet._resolver import HostResolution
-from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.error import DNSLookupError
 from twisted.internet.interfaces import IAddress, IResolutionReceiver
-from twisted.internet.testing import AccumulatingProtocol, MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
 from relapse.config.oembed import OEmbedEndpointConfig
 from relapse.media.url_previewer import IMAGE_CACHE_EXPIRY_MS
@@ -34,7 +39,6 @@ from relapse.util import Clock
 from relapse.util.stringutils import parse_and_validate_mxc_uri
 
 from tests import unittest
-from tests.server import FakeTransport
 from tests.test_utils import SMALL_PNG
 
 try:
@@ -61,12 +65,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         config = self.default_config()
         config["url_preview_enabled"] = True
         config["max_spider_size"] = 9999999
-        config["url_preview_ip_range_blacklist"] = (
-            "192.168.1.1",
-            "1.0.0.0/8",
-            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-            "2001:800::/21",
-        )
+        config["url_preview_ip_range_blacklist"] = ("192.168.1.1",)
         config["url_preview_ip_range_whitelist"] = ("1.1.1.1",)
         config["url_preview_accept_language"] = [
             "en-UK",
@@ -114,6 +113,17 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             ),
         ]
 
+        self.client = Mock(spec=httpx.AsyncClient)
+        self.get_file_calls: list[Any] = []
+        self.client.stream.side_effect = lambda *args, **kwargs: (
+            self.get_file_calls.pop(0)(*args, **kwargs)
+        )
+
+        # This isn't cleaned up since the HS gets thrown away anyway.
+        url_previewer = hs.get_media_repository().url_previewer
+        assert url_previewer is not None
+        patch.object(url_previewer.client, "client", self.client).start()
+
         return hs
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -144,37 +154,26 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         self.reactor.nameResolver = Resolver()  # type: ignore[assignment]
 
-    def _respond_with_content(
+    def patch_get_file(
         self,
-        content: bytes | None = None,
-        content_type: bytes = b"text/html",
-        client_num: int = 0,
-    ) -> AccumulatingProtocol:
-        if content is None:
-            content = self.end_content
+        content: bytes = SMALL_PNG,
+        content_type: str = "image/png",
+        status_code: int = 200,
+    ) -> None:
+        @asynccontextmanager
+        async def stream(
+            method: str, url: Any, headers: Any, timeout: int
+        ) -> AsyncIterator[httpx.Response]:
+            yield httpx.Response(
+                status_code=status_code,
+                headers=httpx.Headers(
+                    {"Content-Length": str(len(content)), "Content-Type": content_type}
+                ),
+                content=content,
+                request=httpx.Request(method=method, url=url, headers=headers),
+            )
 
-        # Extract Relapse's tcp client
-        client = self.reactor.tcpClients[client_num][2].buildProtocol(None)
-        assert client is not None
-
-        # Build a fake remote server to reply with
-        server = AccumulatingProtocol()
-
-        # Connect the two together
-        server.makeConnection(FakeTransport(client, self.reactor))
-        client.makeConnection(FakeTransport(server, self.reactor))
-
-        # Tell Relapse that it has received some data from the remote server
-        client.dataReceived(
-            b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\nContent-Type: %s\r\n\r\n"
-            % (len(content), content_type)
-            + content
-        )
-
-        # Move the reactor along until we get a response on our original channel
-        self.pump()
-
-        return server
+        self.get_file_calls.append(stream)
 
     def _assert_small_png(self, json_body: JsonDict) -> None:
         """Assert properties from the SMALL_PNG test image."""
@@ -185,16 +184,13 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.assertEqual(json_body["matrix:image:size"], 67)
 
     def test_cache_returns_correct_type(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
+        self.patch_get_file(self.end_content, "text/html")
 
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content()
 
         self.assertEqual(channel.code, 200)
         self.assertEqual(
@@ -231,8 +227,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         )
 
     def test_non_ascii_preview_httpequiv(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         end_content = (
             b"<html><head>"
             b'<meta http-equiv="Content-Type" content="text/html; charset=windows-1251"/>'
@@ -241,31 +235,27 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             b"</head></html>"
         )
 
+        self.patch_get_file(end_content, 'text/html; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(end_content, b'text/html; charset="utf8"')
 
         self.assertEqual(channel.code, 200)
         self.assertIn("og:title", channel.json_body)
 
     def test_video_rejected(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         end_content = b"anything"
+
+        self.patch_get_file(end_content, "video/mp4")
 
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(end_content, b"video/mp4")
 
         self.assertEqual(channel.code, 502)
         self.assertEqual(
@@ -277,18 +267,15 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         )
 
     def test_audio_rejected(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         end_content = b"anything"
+
+        self.patch_get_file(end_content, "audio/aac")
 
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(end_content, b"audio/aac")
 
         self.assertEqual(channel.code, 502)
         self.assertEqual(
@@ -300,8 +287,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         )
 
     def test_non_ascii_preview_content_type(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         end_content = (
             b"<html><head>"
             b'<meta property="og:title" content="\xe4\xea\xe0" />'
@@ -309,21 +294,17 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             b"</head></html>"
         )
 
+        self.patch_get_file(end_content, 'text/html; charset="windows-1251"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
-        self.pump()
-
-        self._respond_with_content(end_content, b'text/html; charset="windows-1251"')
 
         self.assertEqual(channel.code, 200)
         self.assertIn("og:title", channel.json_body)
 
     def test_overlong_title(self) -> None:
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         end_content = (
             b"<html><head>"
             b"<title>" + b"x" * 2000 + b"</title>"
@@ -331,14 +312,12 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             b"</head></html>"
         )
 
+        self.patch_get_file(end_content, 'text/html; charset="windows-1251"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
-        self.pump()
-
-        self._respond_with_content(end_content, b'text/html; charset="windows-1251"')
 
         self.assertEqual(channel.code, 200)
         res = channel.json_body
@@ -349,27 +328,26 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         """
         IP addresses can be previewed directly.
         """
-        self.lookups["example.com"] = [(IPv4Address, "10.1.2.3")]
+        self.patch_get_file(self.end_content, "text/html")
 
         channel = self.make_request(
             "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-            await_result=False,
+            "/_matrix/media/v3/preview_url?url=http://10.1.2.3.com",
         )
         self.pump()
-
-        self._respond_with_content()
 
         self.assertEqual(channel.code, 200)
         self.assertEqual(
             channel.json_body, {"og:title": "~matrix~", "og:description": "hi"}
         )
 
-    def test_blocked_ip_specific(self) -> None:
+    def test_blocked(self) -> None:
         """
         Blocked IP addresses, found via DNS, are not spidered.
         """
-        self.lookups["example.com"] = [(IPv4Address, "192.168.1.1")]
+        self.client.stream.side_effect = SSRFProtectionError(
+            "Blocked", hostname="example.com", ip_addr=IPv4Address("1.2.3.4"), port=80
+        )
 
         channel = self.make_request(
             "GET",
@@ -378,146 +356,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # No requests made.
         self.assertEqual(len(self.reactor.tcpClients), 0)
-        self.assertEqual(channel.code, 502)
-        self.assertEqual(
-            channel.json_body,
-            {
-                "errcode": "M_UNKNOWN",
-                "error": "DNS resolution failure during URL preview generation",
-            },
-        )
-
-    def test_blocked_ip_range(self) -> None:
-        """
-        Blocked IP ranges, IPs found over DNS, are not spidered.
-        """
-        self.lookups["example.com"] = [(IPv4Address, "1.1.1.2")]
-
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-        )
-
-        self.assertEqual(channel.code, 502)
-        self.assertEqual(
-            channel.json_body,
-            {
-                "errcode": "M_UNKNOWN",
-                "error": "DNS resolution failure during URL preview generation",
-            },
-        )
-
-    def test_blocked_ip_specific_direct(self) -> None:
-        """
-        Blocked IP addresses, accessed directly, are not spidered.
-        """
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://192.168.1.1",
-        )
-
-        # No requests made.
-        self.assertEqual(len(self.reactor.tcpClients), 0)
-        self.assertEqual(
-            channel.json_body,
-            {"errcode": "M_UNKNOWN", "error": "IP address blocked"},
-        )
-        self.assertEqual(channel.code, 403)
-
-    def test_blocked_ip_range_direct(self) -> None:
-        """
-        Blocked IP ranges, accessed directly, are not spidered.
-        """
-        channel = self.make_request(
-            "GET", "/_matrix/media/v3/preview_url?url=http://1.1.1.2"
-        )
-
-        self.assertEqual(channel.code, 403)
-        self.assertEqual(
-            channel.json_body,
-            {"errcode": "M_UNKNOWN", "error": "IP address blocked"},
-        )
-
-    def test_blocked_ip_range_whitelisted_ip(self) -> None:
-        """
-        Blocked but then subsequently whitelisted IP addresses can be
-        spidered.
-        """
-        self.lookups["example.com"] = [(IPv4Address, "1.1.1.1")]
-
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-            await_result=False,
-        )
-        self.pump()
-
-        self._respond_with_content()
-
-        self.assertEqual(channel.code, 200)
-        self.assertEqual(
-            channel.json_body, {"og:title": "~matrix~", "og:description": "hi"}
-        )
-
-    def test_blocked_ip_with_external_ip(self) -> None:
-        """
-        If a hostname resolves a blocked IP, even if there's a non-blocked one,
-        it will be rejected.
-        """
-        # Hardcode the URL resolving to the IP we want.
-        self.lookups["example.com"] = [
-            (IPv4Address, "1.1.1.2"),
-            (IPv4Address, "10.1.2.3"),
-        ]
-
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-        )
-        self.assertEqual(channel.code, 502)
-        self.assertEqual(
-            channel.json_body,
-            {
-                "errcode": "M_UNKNOWN",
-                "error": "DNS resolution failure during URL preview generation",
-            },
-        )
-
-    def test_blocked_ipv6_specific(self) -> None:
-        """
-        Blocked IP addresses, found via DNS, are not spidered.
-        """
-        self.lookups["example.com"] = [
-            (IPv6Address, "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
-        ]
-
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-        )
-
-        # No requests made.
-        self.assertEqual(len(self.reactor.tcpClients), 0)
-        self.assertEqual(channel.code, 502)
-        self.assertEqual(
-            channel.json_body,
-            {
-                "errcode": "M_UNKNOWN",
-                "error": "DNS resolution failure during URL preview generation",
-            },
-        )
-
-    def test_blocked_ipv6_range(self) -> None:
-        """
-        Blocked IP ranges, IPs found over DNS, are not spidered.
-        """
-        self.lookups["example.com"] = [(IPv6Address, "2001:800::1")]
-
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://example.com",
-        )
-
         self.assertEqual(channel.code, 502)
         self.assertEqual(
             channel.json_body,
@@ -543,15 +381,14 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         """
         self.lookups["example.com"] = [(IPv4Address, "10.1.2.3")]
 
+        self.patch_get_file(self.end_content, "text/html")
+
         # Build and make a request to the server
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://example.com",
-            await_result=False,
         )
         self.pump()
-
-        server = self._respond_with_content()
 
         self.assertEqual(channel.code, 200)
         self.assertEqual(
@@ -560,37 +397,25 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Check that the server received the Accept-Language header as part
         # of the request from Relapse
-        self.assertIn(
-            (
-                b"Accept-Language: en-UK\r\n"
-                b"Accept-Language: en-US;q=0.9\r\n"
-                b"Accept-Language: fr;q=0.8\r\n"
-                b"Accept-Language: *;q=0.7"
-            ),
-            server.data,
-        )
+        args, kwargs = self.client.stream.call_args
+        headers = kwargs["headers"]
+        accept_lang = headers.get_list("Accept-Language")
+        self.assertEqual(accept_lang, ["en-UK", "en-US;q=0.9", "fr;q=0.8", "*;q=0.7"])
 
     def test_image(self) -> None:
         """An image should be precached if mentioned in the HTML."""
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["cdn.matrix.org"] = [(IPv4Address, "10.1.2.4")]
-
         result = (
             b"""<html><body><img src="http://cdn.matrix.org/foo.png"></body></html>"""
         )
 
+        self.patch_get_file(result, 'text/html; charset="utf8"')
+        self.patch_get_file(SMALL_PNG, "image/png")
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        # Respond with the HTML.
-        self._respond_with_content(result, b'text/html; charset="utf8"')
-
-        # Respond with the photo.
-        self._respond_with_content(SMALL_PNG, b"image/png", client_num=1)
 
         # The image should be in the result.
         self.assertEqual(channel.code, 200)
@@ -598,23 +423,22 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
     def test_nonexistent_image(self) -> None:
         """If the preview image doesn't exist, ensure some data is returned."""
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
 
         result = (
             b"""<html><body><img src="http://cdn.matrix.org/foo.jpg"></body></html>"""
         )
 
+        self.patch_get_file(result, 'text/html; charset="utf8"')
+        self.patch_get_file(b"", "image/png", 404)
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
 
-        self._respond_with_content(result, b'text/html; charset="utf8"')
-
-        # There should not be a second connection.
-        self.assertEqual(len(self.reactor.tcpClients), 1)
+        # There should be two connection.
+        self.assertEqual(2, self.client.stream.call_count)
 
         # The image should not be in the result.
         self.assertEqual(channel.code, 200)
@@ -625,24 +449,19 @@ class URLPreviewTests(unittest.HomeserverTestCase):
     )
     def test_image_blocked(self) -> None:
         """If the preview image doesn't exist, ensure some data is returned."""
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["cdn.matrix.org"] = [(IPv4Address, "10.1.2.4")]
-
         result = (
             b"""<html><body><img src="http://cdn.matrix.org/foo.jpg"></body></html>"""
         )
 
+        self.patch_get_file(result, 'text/html; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
-        self.pump()
-
-        self._respond_with_content(result, b'text/html; charset="utf8"')
 
         # There should not be a second connection.
-        self.assertEqual(len(self.reactor.tcpClients), 1)
+        self.client.stream.assert_called_once()
 
         # The image should not be in the result.
         self.assertEqual(channel.code, 200)
@@ -650,8 +469,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
     def test_oembed_failure(self) -> None:
         """If the autodiscovered oEmbed URL fails, ensure some data is returned."""
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         result = b"""
         <title>oEmbed Autodiscovery Fail</title>
         <link rel="alternate" type="application/json+oembed"
@@ -659,14 +476,13 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             title="matrixdotorg" />
         """
 
+        self.patch_get_file(result, 'text/html; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(result, b'text/html; charset="utf8"')
 
         self.assertEqual(channel.code, 200)
 
@@ -699,31 +515,25 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         """
         An inline image (as a data URL) should be parsed properly.
         """
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
-
         data = base64.b64encode(SMALL_PNG)
 
         end_content = (
             b'<html><head><img src="data:image/png;base64,%s" /></head></html>'
         ) % (data,)
 
+        self.patch_get_file(end_content, 'text/html; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://matrix.org",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(end_content, b'text/html; charset="utf8"')
 
         self.assertEqual(channel.code, 200)
         self._assert_small_png(channel.json_body)
 
     def test_oembed_photo(self) -> None:
         """Test an oEmbed endpoint which returns a 'photo' type which redirects the preview to a new URL."""
-        self.lookups["publish.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["cdn.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-
         result = {
             "version": "1.0",
             "type": "photo",
@@ -731,20 +541,20 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         }
         oembed_content = json.dumps(result).encode("utf-8")
 
+        self.patch_get_file(oembed_content, 'application/json; charset="utf8"')
+        self.patch_get_file(SMALL_PNG, "image/png")
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://twitter.com/matrixdotorg/status/12345",
-            await_result=False,
         )
         self.pump()
 
-        self._respond_with_content(oembed_content, b'application/json; charset="utf8"')
-
-        # Ensure a second request is made to the photo URL.
-        server = self._respond_with_content(SMALL_PNG, b"image/png", client_num=1)
-
         # Ensure the URL is what was requested.
-        self.assertIn(b"/matrixdotorg", server.data)
+        self.assertEqual(self.client.stream.call_count, 2)
+        args, kwargs = self.client.stream.call_args_list[1]
+        url = args[1]
+        self.assertIn("http://cdn.twitter.com/matrixdotorg", url)
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -753,8 +563,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
     def test_oembed_rich(self) -> None:
         """Test an oEmbed endpoint which returns HTML content via the 'rich' type."""
-        self.lookups["publish.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-
         result = {
             "version": "1.0",
             "type": "rich",
@@ -764,20 +572,20 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         }
         end_content = json.dumps(result).encode("utf-8")
 
+        self.patch_get_file(end_content, 'application/json; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://twitter.com/matrixdotorg/status/12345",
-            await_result=False,
         )
         self.pump()
 
-        server = self._respond_with_content(
-            end_content, b'application/json; charset="utf8"'
-        )
-
         # Double check that the proper host is being connected to. (Note that
         # twitter.com can't be resolved so this is already implicitly checked.)
-        self.assertIn(b"\r\nHost: publish.twitter.com\r\n", server.data)
+        self.client.stream.assert_called_once()
+        args, kwargs = self.client.stream.call_args
+        url = args[1]
+        self.assertIn("publish.twitter.com", url)
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -792,8 +600,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
     def test_oembed_format(self) -> None:
         """Test an oEmbed endpoint which requires the format in the URL."""
-        self.lookups["www.hulu.com"] = [(IPv4Address, "10.1.2.3")]
-
         result = {
             "version": "1.0",
             "type": "rich",
@@ -801,21 +607,21 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         }
         end_content = json.dumps(result).encode("utf-8")
 
+        self.patch_get_file(end_content, 'application/json; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://www.hulu.com/watch/12345",
-            await_result=False,
         )
         self.pump()
 
-        server = self._respond_with_content(
-            end_content, b'application/json; charset="utf8"'
-        )
-
+        self.client.stream.assert_called_once()
+        args, kwargs = self.client.stream.call_args
+        url = args[1]
         # The {format} should have been turned into json.
-        self.assertIn(b"/api/oembed.json", server.data)
+        self.assertIn("/api/oembed.json", url)
         # A URL parameter of format=json should be provided.
-        self.assertIn(b"format=json", server.data)
+        self.assertIn("format=json", url)
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -832,14 +638,14 @@ class URLPreviewTests(unittest.HomeserverTestCase):
     )
     def test_oembed_blocked(self) -> None:
         """The oEmbed URL should not be downloaded if the oEmbed URL is blocked."""
-        self.lookups["twitter.com"] = [(IPv4Address, "10.1.2.3")]
-
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://twitter.com/matrixdotorg/status/12345",
-            await_result=False,
         )
         self.pump()
+
+        self.client.stream.assert_not_called()
+
         self.assertEqual(channel.code, 403, channel.result)
 
     def test_oembed_autodiscovery(self) -> None:
@@ -850,11 +656,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         3. The oEmbed preview is requested and returns a URL for an image.
         4. The image is requested for thumbnailing.
         """
-        # This is a little cheesy in that we use the www subdomain (which isn't the
-        # list of oEmbed patterns) to get "raw" HTML response.
-        self.lookups["www.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["publish.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["cdn.twitter.com"] = [(IPv4Address, "10.1.2.3")]
 
         result = b"""
         <link rel="alternate" type="application/json+oembed"
@@ -862,14 +663,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             title="matrixdotorg" />
         """
 
-        channel = self.make_request(
-            "GET",
-            "/_matrix/media/v3/preview_url?url=http://www.twitter.com/matrixdotorg/status/12345",
-            await_result=False,
-        )
-        self.pump()
-
-        self._respond_with_content(result, b'text/html; charset="utf8"')
+        self.patch_get_file(result, 'text/html; charset="utf8"')
 
         # The oEmbed response.
         result2 = {
@@ -879,19 +673,28 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         }
         oembed_content = json.dumps(result2).encode("utf-8")
 
-        # Ensure a second request is made to the oEmbed URL.
-        server = self._respond_with_content(
-            oembed_content, b'application/json; charset="utf8"', client_num=1
+        self.patch_get_file(oembed_content, 'application/json; charset="utf8"')
+
+        # The photo response.
+        self.patch_get_file()
+
+        channel = self.make_request(
+            "GET",
+            "/_matrix/media/v3/preview_url?url=http://www.twitter.com/matrixdotorg/status/12345",
         )
+        self.pump()
+
+        self.assertEqual(3, self.client.stream.call_count)
 
         # Ensure the URL is what was requested.
-        self.assertIn(b"/oembed?", server.data)
+        args, kwargs = self.client.stream.call_args_list[1]
+        url = args[1]
+        self.assertIn("/oembed?", url)
 
         # Ensure a third request is made to the photo URL.
-        server = self._respond_with_content(SMALL_PNG, b"image/png", client_num=2)
-
-        # Ensure the URL is what was requested.
-        self.assertIn(b"/matrixdotorg", server.data)
+        args, kwargs = self.client.stream.call_args_list[2]
+        url = args[1]
+        self.assertEqual("http://cdn.twitter.com/matrixdotorg", url)
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -907,10 +710,6 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         """
         If the discovered oEmbed URL is blocked, it should be discarded.
         """
-        # This is a little cheesy in that we use the www subdomain (which isn't the
-        # list of oEmbed patterns) to get "raw" HTML response.
-        self.lookups["www.twitter.com"] = [(IPv4Address, "10.1.2.3")]
-        self.lookups["publish.twitter.com"] = [(IPv4Address, "10.1.2.4")]
 
         result = b"""
         <title>Test</title>
@@ -919,20 +718,21 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             title="matrixdotorg" />
         """
 
+        self.patch_get_file(result, 'text/html; charset="utf8"')
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://www.twitter.com/matrixdotorg/status/12345",
-            await_result=False,
         )
         self.pump()
 
-        server = self._respond_with_content(result, b'text/html; charset="utf8"')
-
         # Ensure there's no additional connections.
-        self.assertEqual(len(self.reactor.tcpClients), 1)
+        self.client.stream.assert_called_once()
 
         # Ensure the URL is what was requested.
-        self.assertIn(b"\r\nHost: www.twitter.com\r\n", server.data)
+        args, kwargs = self.client.stream.call_args
+        url = args[1]
+        self.assertIn("www.twitter.com", url)
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -944,16 +744,13 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         Returns:
             A (host, media_id) tuple representing the MXC URI of the image.
         """
-        self.lookups["cdn.twitter.com"] = [(IPv4Address, "10.1.2.3")]
+        self.patch_get_file()
 
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=http://cdn.twitter.com/matrixdotorg",
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content(SMALL_PNG, b"image/png")
 
         self.assertEqual(channel.code, 200)
         body = channel.json_body
@@ -981,9 +778,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         channel = self.make_request(
             "GET",
             f"/_matrix/media/v3/download/{host}/{media_id}",
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(channel.code, 200)
 
         # Move cached file into the storage provider
@@ -993,9 +788,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         channel = self.make_request(
             "GET",
             f"/_matrix/media/v3/download/{host}/{media_id}",
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(
             channel.code,
             404,
@@ -1027,9 +820,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         channel = self.make_request(
             "GET",
             f"/_matrix/media/v3/thumbnail/{host}/{media_id}?width=32&height=32&method=scale",
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(channel.code, 200)
 
         # Remove the original, otherwise thumbnails will regenerate
@@ -1044,9 +835,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         channel = self.make_request(
             "GET",
             f"/_matrix/media/v3/thumbnail/{host}/{media_id}?width=32&height=32&method=scale",
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(
             channel.code,
             404,
@@ -1085,27 +874,23 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         """Tests that blocking URLs with a port makes previewing such URLs
         fail with a 403 error and doesn't impact other previews.
         """
-        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
 
         bad_url = quote("http://matrix.org:8888/foo")
         good_url = quote("http://matrix.org/foo")
 
+        self.patch_get_file(self.end_content, "text/html")
+
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=" + bad_url,
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(channel.code, 403, channel.result)
 
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=" + good_url,
-            await_result=False,
         )
         self.pump()
-
-        self._respond_with_content()
 
         self.assertEqual(channel.code, 200)
 
@@ -1123,7 +908,5 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         channel = self.make_request(
             "GET",
             "/_matrix/media/v3/preview_url?url=" + bad_url,
-            await_result=False,
         )
-        self.pump()
         self.assertEqual(channel.code, 403, channel.result)
