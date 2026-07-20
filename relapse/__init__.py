@@ -22,8 +22,7 @@ import sys
 from typing import Any
 
 from PIL import ImageFile
-
-from twisted.internet import asyncioreactor
+from txasyncio import AsyncioReactor
 
 from relapse.util.rust import check_rust_lib_up_to_date
 
@@ -39,20 +38,21 @@ if py_version < (3, 11):
     print("Relapse requires Python 3.11 or above.")
     sys.exit(1)
 
-# Use the asyncio reactor, but if this is a forked run then don't crash.
+# Use the txasyncio reactor, but if this is a forked run then don't crash.
 if "twisted.internet.reactor" in sys.modules:
     from twisted.internet import reactor
 
-    if not isinstance(reactor, asyncioreactor.AsyncioSelectorReactor):
+    if not isinstance(reactor, AsyncioReactor):  # type: ignore[unreachable]
         print(reactor)
-        print("Relapse requires using the asyncioreactor.")
+        print("Relapse requires using the txasyncio AsyncioReactor.")
         sys.exit(1)
 
-    print(f"Reactor already installed: {reactor.__class__.__name__}")
+    print(f"Reactor already installed: {reactor.__class__.__name__}")  # type: ignore[unreachable]
 else:
-    event_loop = asyncio.new_event_loop()
+    from twisted.internet.main import installReactor
 
-    asyncioreactor.install(event_loop)
+    event_loop = asyncio.new_event_loop()
+    installReactor(AsyncioReactor(event_loop))
 
 # Twisted and canonicaljson will fail to import when this file is executed to
 # get the __version__ during a fresh install. That's OK and subsequent calls to

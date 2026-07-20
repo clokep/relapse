@@ -115,6 +115,8 @@ dependencies = [
     # ----------------------
     # we use the TYPE_CHECKER.redefine method added in jsonschema 3.0.0
     "jsonschema>=3.0.0",
+    # asyncio-compatible Twisted reactor
+    "txasyncio@git+https://github.com/clokep/txasyncio",
     # We choose 2.0 as a lower bound: the most recent backwards incompatible release.
     # It seems generally available, judging by https://pkgs.org/search/?q=immutabledict
     "immutabledict>=2.0",

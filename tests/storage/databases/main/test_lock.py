@@ -14,8 +14,8 @@
 
 
 from twisted.internet import defer, reactor
-from twisted.internet.base import ReactorBase
 from twisted.internet.defer import Deferred
+from twisted.internet.interfaces import IReactorTime
 from twisted.internet.testing import MemoryReactor
 
 from relapse.server import HomeServer
@@ -69,11 +69,11 @@ class LockTestCase(unittest.HomeserverTestCase):
         # contended (https://github.com/matrix-org/synapse/issues/12841), we call
         # `runUntilCurrent` on `twisted.internet.reactor`, which is a different
         # reactor to that used by the homeserver.
-        assert isinstance(reactor, ReactorBase)
+        assert IReactorTime.providedBy(reactor)
         self.get_success(task1)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task2)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task3)
 
         # At most one task should have held the lock at a time.
@@ -220,11 +220,11 @@ class ReadWriteLockTestCase(unittest.HomeserverTestCase):
         # contended (https://github.com/matrix-org/synapse/issues/12841), we call
         # `runUntilCurrent` on `twisted.internet.reactor`, which is a different
         # reactor to that used by the homeserver.
-        assert isinstance(reactor, ReactorBase)
+        assert IReactorTime.providedBy(reactor)
         self.get_success(task1)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task2)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task3)
 
         # At most one task should have held the lock at a time.
@@ -272,11 +272,11 @@ class ReadWriteLockTestCase(unittest.HomeserverTestCase):
         # contended (https://github.com/matrix-org/synapse/issues/12841), we call
         # `runUntilCurrent` on `twisted.internet.reactor`, which is a different
         # reactor to that used by the homeserver.
-        assert isinstance(reactor, ReactorBase)
+        assert IReactorTime.providedBy(reactor)
         self.get_success(task1)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task2)
-        reactor.runUntilCurrent()
+        reactor.iterate(0)
         self.get_success(task3)
 
         # At most one task should have held the lock at a time.
