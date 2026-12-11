@@ -135,8 +135,7 @@ dependencies = [
     "httpx[socks]>=0.28.1",
     "httpx-secure>=1.2.0",
     "truststore>=0.10.4",
-    # A version that is compatible with cryptography 44.x.
-    "pyOpenSSL>=24.3.0",
+    "pyOpenSSL>=26.3.0",
     "PyYAML>=6.0",
     "pyasn1>=0.6.5",
     "pyasn1-modules>=0.0.7",
@@ -318,7 +317,7 @@ types-netaddr = ">=0.8.0.6"
 types-opentracing = ">=2.4.10.20260408"
 types-Pillow = ">=8.3.4"
 types-psycopg2 = ">=2.9.21.20260422"
-types-pyOpenSSL = ">=20.0.7"
+types-pyOpenSSL = ">=24.1.0"
 types-PyYAML = ">=6.0.12.20260906"
 types-requests = ">=2.26.0"
 types-setuptools = ">=82.0.0.20260408"
