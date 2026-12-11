@@ -16,7 +16,7 @@ import abc
 import re
 import string
 from collections.abc import Mapping, MutableMapping, Set
-from enum import Enum
+from enum import Enum, StrEnum
 from re import Match
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeVar, overload
 
@@ -44,11 +44,12 @@ from relapse.util.cancellation import cancellable
 from relapse.util.stringutils import parse_and_validate_server_name
 
 if TYPE_CHECKING:
-    from typing_extensions import Self
+    from typing import Self
 
     from relapse.appservice.api import ApplicationService
-    from relapse.storage.databases.main import DataStore, PurgeEventsStore
+    from relapse.storage.databases.main import DataStore
     from relapse.storage.databases.main.appservice import ApplicationServiceWorkerStore
+    from relapse.storage.databases.main.purge_events import PurgeEventsStore
 
 # Define a state map type from type/state_key to T (usually an event ID or
 # event)
@@ -1160,7 +1161,7 @@ class RetentionPolicy:
     max_lifetime: int | None = None
 
 
-class TaskStatus(str, Enum):
+class TaskStatus(StrEnum):
     """Status of a scheduled task"""
 
     # Task is scheduled but not active

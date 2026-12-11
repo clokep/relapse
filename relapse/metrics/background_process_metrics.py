@@ -20,8 +20,7 @@ from functools import wraps
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from prometheus_client import Metric
-from prometheus_client.core import REGISTRY, Counter, Gauge
+from prometheus_client import REGISTRY, Counter, Gauge, Metric
 from typing_extensions import ParamSpec
 
 from twisted.internet import defer
@@ -36,7 +35,7 @@ from relapse.metrics._types import Collector
 
 if TYPE_CHECKING:
     # Old versions don't have `LiteralString`
-    from typing_extensions import LiteralString
+    from typing import LiteralString
 
 
 logger = logging.getLogger(__name__)
