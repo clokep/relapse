@@ -4111,4 +4111,4 @@ url-preview = ["beautifulsoup4"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "d6d2d8bbee9435f7404b9afa5449f6483d61b0e6deff2389eb62ed7d6014cbfb"
+content-hash = "b8bc5c0f49268058316d83aadb72a975924d92569569102906025a7e69571d8a"
