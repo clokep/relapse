@@ -128,8 +128,7 @@ dependencies = [
     "signedjson>=1.1.4,<2.0.0",
     # validating SSL certs for IP addresses requires service_identity 18.1.
     "service-identity>=18.1.0",
-    # Twisted 22.8.0 fixes compatibility with cryptography >= 37.
-    "Twisted[tls]>=22.8.0",
+    "Twisted[tls]>=24.7.0",
     # Zope.interface 6.2 adds support for the pipe operator for unions.
     "zope_interface>=6.2",
     "httpx[socks]>=0.28.1",
