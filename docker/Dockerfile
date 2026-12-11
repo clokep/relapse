@@ -84,6 +84,11 @@ RUN if [ -z "$TEST_ONLY_IGNORE_POETRY_LOCKFILE" ]; then \
   touch /relapse/requirements.txt; \
   fi
 
+# Split requirements into hashable and VCS files. pip's hash-checking mode cannot
+# verify version-control dependencies, so keep them separate.
+RUN grep -E '@ (git|hg|svn|bzr)\+' /relapse/requirements.txt > /relapse/requirements-vcs.txt || :; \
+    grep -vE '@ (git|hg|svn|bzr)\+' /relapse/requirements.txt > /relapse/requirements-hashed.txt || :
+
 ###
 ### Stage 1: builder
 ###
@@ -130,9 +135,10 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=$CARGO_NET_GIT_FETCH_WITH_CLI
 # used while you develop on the source
 #
 # This is aiming at installing the `[tool.poetry.depdendencies]` from pyproject.toml.
-COPY --from=requirements /relapse/requirements.txt /relapse/
+COPY --from=requirements /relapse/requirements*.txt /relapse/
 RUN --mount=type=cache,target=/root/.cache/pip \
-  pip install --prefix="/install" --no-deps --no-warn-script-location -r /relapse/requirements.txt
+  pip install --prefix="/install" --no-deps --no-warn-script-location -r /relapse/requirements-hashed.txt && \
+  pip install --prefix="/install" --no-deps --no-warn-script-location -r /relapse/requirements-vcs.txt
 
 # Copy over the rest of the relapse source code.
 COPY relapse /relapse/relapse/

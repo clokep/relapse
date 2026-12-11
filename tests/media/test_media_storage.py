@@ -21,6 +21,7 @@ from unittest.mock import Mock
 from urllib import parse
 
 import attr
+import httpx
 from parameterized import parameterized, parameterized_class
 from PIL import Image as Image
 
@@ -129,8 +130,8 @@ class _TestImage:
     """
 
     data: bytes
-    content_type: bytes
-    extension: bytes
+    content_type: str
+    extension: str
     expected_cropped: bytes | None = None
     expected_scaled: bytes | None = None
     expected_found: bool = True
@@ -145,8 +146,8 @@ class _TestImage:
         (
             _TestImage(
                 SMALL_PNG,
-                b"image/png",
-                b".png",
+                "image/png",
+                ".png",
                 unhexlify(
                     b"89504e470d0a1a0a0000000d4948445200000020000000200806"
                     b"000000737a7af40000001a49444154789cedc101010000008220"
@@ -169,8 +170,8 @@ class _TestImage:
                     b"4154789c636800000082008177cd72b60000000049454e44ae426"
                     b"082"
                 ),
-                b"image/png",
-                b".png",
+                "image/png",
+                ".png",
                 # Note that we don't check the output since it varies across
                 # different versions of Pillow.
             ),
@@ -182,16 +183,16 @@ class _TestImage:
                     b"524946461a000000574542505650384c0d0000002f0000001007"
                     b"1011118888fe0700"
                 ),
-                b"image/webp",
-                b".webp",
+                "image/webp",
+                ".webp",
             ),
         ),
         # an empty file
         (
             _TestImage(
                 b"",
-                b"image/gif",
-                b".gif",
+                "image/gif",
+                ".gif",
                 expected_found=False,
                 unable_to_thumbnail=True,
             ),
@@ -208,8 +209,8 @@ class _TestImage:
   <circle cx="100" cy="100" r="50" stroke="black"
     stroke-width="5" fill="red" />
 </svg>""",
-                b"image/svg",
-                b".svg",
+                "image/svg",
+                ".svg",
                 expected_found=False,
                 unable_to_thumbnail=True,
                 is_inline=False,
@@ -225,7 +226,7 @@ class MediaRepoTests(unittest.HomeserverTestCase):
     def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
         self.fetches: list[
             tuple[
-                Deferred[tuple[bytes, tuple[int, dict[bytes, list[bytes]]]]],
+                Deferred[tuple[bytes, tuple[int, httpx.Headers]]],
                 str,
                 str,
                 QueryParams | None,
@@ -241,12 +242,12 @@ class MediaRepoTests(unittest.HomeserverTestCase):
             max_size: int | None = None,
             ignore_backoff: bool = False,
             follow_redirects: bool = False,
-        ) -> "Deferred[tuple[int, dict[bytes, list[bytes]]]]":
+        ) -> "Deferred[tuple[int, httpx.Headers]]":
             """A mock for MatrixFederationHttpClient.get_file."""
 
             def write_to(
-                r: tuple[bytes, tuple[int, dict[bytes, list[bytes]]]],
-            ) -> tuple[int, dict[bytes, list[bytes]]]:
+                r: tuple[bytes, tuple[int, httpx.Headers]],
+            ) -> tuple[int, httpx.Headers]:
                 data, response = r
                 output_stream.write(data)
                 return response
@@ -256,7 +257,7 @@ class MediaRepoTests(unittest.HomeserverTestCase):
                 output_stream.write(f.value.response)
                 return f
 
-            d: Deferred[tuple[bytes, tuple[int, dict[bytes, list[bytes]]]]] = Deferred()
+            d: Deferred[tuple[bytes, tuple[int, httpx.Headers]]] = Deferred()
             self.fetches.append((d, destination, path, args))
             # Note that this callback changes the value held by d.
             d_after_callback = d.addCallbacks(write_to, write_err)
@@ -295,7 +296,7 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         self.media_id = "example.com/12345"
 
     def _req(
-        self, content_disposition: bytes | None, include_content_type: bool = True
+        self, content_disposition: str | None, include_content_type: bool = True
     ) -> FakeChannel:
         channel = self.make_request(
             "GET",
@@ -317,17 +318,17 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         )
 
         headers = {
-            b"Content-Length": [b"%d" % (len(self.test_image.data))],
+            "Content-Length": str(len(self.test_image.data)),
         }
 
         if include_content_type:
-            headers[b"Content-Type"] = [self.test_image.content_type]
+            headers["Content-Type"] = self.test_image.content_type
 
         if content_disposition:
-            headers[b"Content-Disposition"] = [content_disposition]
+            headers["Content-Disposition"] = content_disposition
 
         self.fetches[0][0].callback(
-            (self.test_image.data, (len(self.test_image.data), headers))
+            (self.test_image.data, (len(self.test_image.data), httpx.Headers(headers)))
         )
 
         self.pump()
@@ -337,13 +338,13 @@ class MediaRepoTests(unittest.HomeserverTestCase):
 
     def test_handle_missing_content_type(self) -> None:
         channel = self._req(
-            b"attachment; filename=out" + self.test_image.extension,
+            "attachment; filename=out" + self.test_image.extension,
             include_content_type=False,
         )
         headers = channel.headers
         self.assertEqual(channel.code, 200)
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Type"), [b"application/octet-stream"]
+            headers.getRawHeaders("Content-Type"), ["application/octet-stream"]
         )
 
     def test_disposition_filename_ascii(self) -> None:
@@ -351,17 +352,17 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         If the filename is filename=<ascii> then Relapse will decode it as an
         ASCII string, and use filename= in the response.
         """
-        channel = self._req(b"attachment; filename=out" + self.test_image.extension)
+        channel = self._req("attachment; filename=out" + self.test_image.extension)
 
         headers = channel.headers
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Type"), [self.test_image.content_type]
+            headers.getRawHeaders("Content-Type"), [self.test_image.content_type]
         )
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Disposition"),
+            headers.getRawHeaders("Content-Disposition"),
             [
-                (b"inline" if self.test_image.is_inline else b"attachment")
-                + b"; filename=out"
+                ("inline" if self.test_image.is_inline else "attachment")
+                + "; filename=out"
                 + self.test_image.extension
             ],
         )
@@ -372,20 +373,20 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         correctly decode it as the UTF-8 string, and use filename* in the
         response.
         """
-        filename = parse.quote("\u2603".encode()).encode("ascii")
+        filename = parse.quote("\u2603".encode())
         channel = self._req(
-            b"attachment; filename*=utf-8''" + filename + self.test_image.extension
+            "attachment; filename*=utf-8''" + filename + self.test_image.extension
         )
 
         headers = channel.headers
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Type"), [self.test_image.content_type]
+            headers.getRawHeaders("Content-Type"), [self.test_image.content_type]
         )
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Disposition"),
+            headers.getRawHeaders("Content-Disposition"),
             [
-                (b"inline" if self.test_image.is_inline else b"attachment")
-                + b"; filename*=utf-8''"
+                ("inline" if self.test_image.is_inline else "attachment")
+                + "; filename*=utf-8''"
                 + filename
                 + self.test_image.extension
             ],
@@ -400,11 +401,11 @@ class MediaRepoTests(unittest.HomeserverTestCase):
 
         headers = channel.headers
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Type"), [self.test_image.content_type]
+            headers.getRawHeaders("Content-Type"), [self.test_image.content_type]
         )
         self.assertEqual(
-            headers.getRawHeaders(b"Content-Disposition"),
-            [b"inline" if self.test_image.is_inline else b"attachment"],
+            headers.getRawHeaders("Content-Disposition"),
+            ["inline" if self.test_image.is_inline else "attachment"],
         )
 
     def test_thumbnail_crop(self) -> None:
@@ -549,11 +550,11 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         self.pump()
 
         headers = {
-            b"Content-Length": [b"%d" % (len(self.test_image.data))],
-            b"Content-Type": [self.test_image.content_type],
+            "Content-Length": str(len(self.test_image.data)),
+            "Content-Type": self.test_image.content_type,
         }
         self.fetches[0][0].callback(
-            (self.test_image.data, (len(self.test_image.data), headers))
+            (self.test_image.data, (len(self.test_image.data), httpx.Headers(headers)))
         )
         self.pump()
 
@@ -561,8 +562,8 @@ class MediaRepoTests(unittest.HomeserverTestCase):
             self.assertEqual(channel.code, 200)
 
             self.assertEqual(
-                channel.headers.getRawHeaders(b"Cross-Origin-Resource-Policy"),
-                [b"cross-origin"],
+                channel.headers.getRawHeaders("Cross-Origin-Resource-Policy"),
+                ["cross-origin"],
             )
 
             if expected_body is not None:
@@ -595,7 +596,7 @@ class MediaRepoTests(unittest.HomeserverTestCase):
 
         We are not particular about which thumbnail is chosen."""
 
-        content_type = self.test_image.content_type.decode()
+        content_type = self.test_image.content_type
         media_repo = self.hs.get_media_repository()
         thumbnail_resouce = ThumbnailServlet(
             self.hs, media_repo, media_repo.media_storage
@@ -625,7 +626,7 @@ class MediaRepoTests(unittest.HomeserverTestCase):
                         length=256,
                     ),
                 ],
-                file_id=f"image{self.test_image.extension.decode()}",
+                file_id=f"image{self.test_image.extension}",
                 url_cache=False,
                 server_name=None,
             )
@@ -636,12 +637,12 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         Tests that the `X-Robots-Tag` header is present, which informs web crawlers
         to not index, archive, or follow links in media.
         """
-        channel = self._req(b"attachment; filename=out" + self.test_image.extension)
+        channel = self._req("attachment; filename=out" + self.test_image.extension)
 
         headers = channel.headers
         self.assertEqual(
-            headers.getRawHeaders(b"X-Robots-Tag"),
-            [b"noindex, nofollow, noarchive, noimageindex"],
+            headers.getRawHeaders("X-Robots-Tag"),
+            ["noindex, nofollow, noarchive, noimageindex"],
         )
 
     def test_cross_origin_resource_policy_header(self) -> None:
@@ -649,13 +650,13 @@ class MediaRepoTests(unittest.HomeserverTestCase):
         Test that the Cross-Origin-Resource-Policy header is set to "cross-origin"
         allowing web clients to embed media from the downloads API.
         """
-        channel = self._req(b"attachment; filename=out" + self.test_image.extension)
+        channel = self._req("attachment; filename=out" + self.test_image.extension)
 
         headers = channel.headers
 
         self.assertEqual(
-            headers.getRawHeaders(b"Cross-Origin-Resource-Policy"),
-            [b"cross-origin"],
+            headers.getRawHeaders("Cross-Origin-Resource-Policy"),
+            ["cross-origin"],
         )
 
     def test_unknown_v3_endpoint(self) -> None:
@@ -692,12 +693,10 @@ class MediaRepoTests(unittest.HomeserverTestCase):
             self.fetches[1][2], f"/_matrix/media/r0/download/{self.media_id}"
         )
 
-        headers = {
-            b"Content-Length": [b"%d" % (len(self.test_image.data))],
-        }
+        headers = {"Content-Length": str(len(self.test_image.data))}
 
         self.fetches[1][0].callback(
-            (self.test_image.data, (len(self.test_image.data), headers))
+            (self.test_image.data, (len(self.test_image.data), httpx.Headers(headers)))
         )
 
         self.pump()

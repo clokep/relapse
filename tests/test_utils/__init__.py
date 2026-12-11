@@ -16,24 +16,11 @@
 Utilities for running the unit tests
 """
 
-import json
 import sys
 import warnings
 from binascii import unhexlify
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
-
-import attr
-import zope.interface
-
-from twisted.internet.interfaces import IProtocol
-from twisted.python.failure import Failure
-from twisted.web.client import ResponseDone
-from twisted.web.http import RESPONSES
-from twisted.web.http_headers import Headers
-from twisted.web.iweb import IResponse
-
-from relapse.types import JsonSerializable
 
 if TYPE_CHECKING:
     from sys import UnraisableHookArgs
@@ -67,45 +54,6 @@ def setup_awaitable_errors() -> Callable[[], None]:
     sys.unraisablehook = unraisablehook
 
     return cleanup
-
-
-# Type ignore: it does not fully implement IResponse, but is good enough for tests
-@zope.interface.implementer(IResponse)
-@attr.s(slots=True, frozen=True, auto_attribs=True)
-class FakeResponse:  # type: ignore[misc]
-    """A fake twisted.web.IResponse object
-
-    there is a similar class at treq.test.test_response, but it lacks a `phrase`
-    attribute, and didn't support deliverBody until recently.
-    """
-
-    version: tuple[bytes, int, int] = (b"HTTP", 1, 1)
-
-    # HTTP response code
-    code: int = 200
-
-    # body of the response
-    body: bytes = b""
-
-    headers: Headers = attr.Factory(Headers)
-
-    @property
-    def phrase(self) -> bytes:
-        return RESPONSES.get(self.code, b"Unknown Status")
-
-    @property
-    def length(self) -> int:
-        return len(self.body)
-
-    def deliverBody(self, protocol: IProtocol) -> None:
-        protocol.dataReceived(self.body)
-        protocol.connectionLost(Failure(ResponseDone()))
-
-    @classmethod
-    def json(cls, *, code: int = 200, payload: JsonSerializable) -> "FakeResponse":
-        headers = Headers({"Content-Type": ["application/json"]})
-        body = json.dumps(payload).encode("utf-8")
-        return cls(code=code, body=body, headers=headers)
 
 
 # A small image used in some tests.

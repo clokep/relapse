@@ -14,6 +14,8 @@
 
 from unittest.mock import Mock
 
+import httpx
+
 from relapse.media._base import add_file_headers, get_filename_from_headers
 
 from tests import unittest
@@ -22,17 +24,17 @@ from tests import unittest
 class GetFileNameFromHeadersTests(unittest.TestCase):
     # input -> expected result
     TEST_CASES = {
-        b"attachment; filename=abc.txt": "abc.txt",
-        b'attachment; filename="azerty"': "azerty",
-        b'attachment; filename="aze%20rty"': "aze%20rty",
-        b'attachment; filename="aze"rty"': 'aze"rty',
-        b'attachment; filename="azer;ty"': "azer;ty",
-        b"attachment; filename*=utf-8''foo%C2%A3bar": "foo£bar",
+        "attachment; filename=abc.txt": "abc.txt",
+        'attachment; filename="azerty"': "azerty",
+        'attachment; filename="aze%20rty"': "aze%20rty",
+        'attachment; filename="aze"rty"': 'aze"rty',
+        'attachment; filename="azer;ty"': "azer;ty",
+        "attachment; filename*=utf-8''foo%C2%A3bar": "foo£bar",
     }
 
     def tests(self) -> None:
         for hdr, expected in self.TEST_CASES.items():
-            res = get_filename_from_headers({b"Content-Disposition": [hdr]})
+            res = get_filename_from_headers(httpx.Headers({"Content-Disposition": hdr}))
             self.assertEqual(
                 res,
                 expected,

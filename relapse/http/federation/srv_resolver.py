@@ -23,8 +23,6 @@ import dns.resolver
 
 from twisted.internet.error import ConnectError
 
-from relapse.util.async_helpers import schedule_coro
-
 logger = logging.getLogger(__name__)
 
 SERVER_CACHE: dict[str, list["Server"]] = {}
@@ -133,9 +131,7 @@ class SrvResolver:
                 return _sort_server_list(servers)
 
         try:
-            answer = await schedule_coro(
-                self._dns_client.resolve(service_name, dns.rdatatype.SRV)
-            )
+            answer = await self._dns_client.resolve(service_name, dns.rdatatype.SRV)
         except dns.resolver.NXDOMAIN:
             # TODO: cache this. We can get the SOA out of the exception, and use
             # the negative-TTL value.

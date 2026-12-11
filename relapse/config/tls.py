@@ -13,13 +13,10 @@
 # limitations under the License.
 
 import logging
-from re import Pattern
+import ssl
 from typing import Any
 
-from matrix_common.regex import glob_to_regex
-
-from OpenSSL import SSL, crypto
-from twisted.internet._sslverify import Certificate, trustRootFromCertificates
+from OpenSSL import crypto
 
 from relapse.config._base import Config, ConfigError, read_file
 from relapse.types import JsonDict
@@ -51,46 +48,6 @@ class TlsConfig(Config):
             "federation_verify_certificates", True
         )
 
-        # Minimum TLS version to use for outbound federation traffic
-        self.federation_client_minimum_tls_version = str(
-            config.get("federation_client_minimum_tls_version", 1)
-        )
-
-        if self.federation_client_minimum_tls_version not in ["1", "1.1", "1.2", "1.3"]:
-            raise ConfigError(
-                "federation_client_minimum_tls_version must be one of: 1, 1.1, 1.2, 1.3"
-            )
-
-        # Prevent people shooting themselves in the foot here by setting it to
-        # the biggest number blindly
-        if self.federation_client_minimum_tls_version == "1.3":
-            if getattr(SSL, "OP_NO_TLSv1_3", None) is None:
-                raise ConfigError(
-                    "federation_client_minimum_tls_version cannot be 1.3, "
-                    "your OpenSSL does not support it"
-                )
-
-        # Whitelist of domains to not verify certificates for
-        fed_whitelist_entries = config.get(
-            "federation_certificate_verification_whitelist", []
-        )
-        if fed_whitelist_entries is None:
-            fed_whitelist_entries = []
-
-        # Support globs (*) in whitelist values
-        self.federation_certificate_verification_whitelist: list[Pattern] = []
-        for entry in fed_whitelist_entries:
-            try:
-                entry_regex = glob_to_regex(entry.encode("ascii").decode("ascii"))
-            except UnicodeEncodeError:
-                raise ConfigError(
-                    "IDNA domain names are not allowed in the "
-                    f"federation_certificate_verification_whitelist: {entry}"
-                )
-
-            # Convert globs to regex
-            self.federation_certificate_verification_whitelist.append(entry_regex)
-
         # List of custom certificate authorities for federation traffic validation
         custom_ca_list = config.get("federation_custom_ca_list", None)
 
@@ -105,21 +62,17 @@ class TlsConfig(Config):
                     "federation_custom_ca_list specified without any certificate files"
                 )
 
-            certs = []
+            self.federation_ca_trust_root = ssl.create_default_context()
             for ca_file in custom_ca_list:
                 logger.debug("Reading custom CA certificate file: %s", ca_file)
-                content = read_file(ca_file, "federation_custom_ca_list", as_bytes=True)
 
                 # Parse the CA certificates
                 try:
-                    cert_base = Certificate.loadPEM(content)
-                    certs.append(cert_base)
+                    self.federation_ca_trust_root.load_verify_locations(ca_file)
                 except Exception as e:
                     raise ConfigError(
                         f"Error parsing custom CA certificate file {ca_file}: {e}"
                     )
-
-            self.federation_ca_trust_root = trustRootFromCertificates(certs)
 
         # This config option applies to non-federation HTTP clients
         # (e.g. for talking to recaptcha, identity servers, and such)

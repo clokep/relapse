@@ -683,9 +683,9 @@ class MediaRepository:
 
             await finish()
 
-            if b"Content-Type" in headers:
-                media_type = headers[b"Content-Type"][0].decode("ascii")
-            else:
+            try:
+                media_type = headers["Content-Type"]
+            except KeyError:
                 media_type = "application/octet-stream"
             upload_name = get_filename_from_headers(headers)
             time_now_ms = self.clock.time_msec()

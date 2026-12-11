@@ -14,21 +14,19 @@
 
 
 import json
+from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from typing import Any
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import attr
-
-from twisted.web.http_headers import Headers
-from twisted.web.iweb import IResponse
+import httpx
 
 from relapse.server import HomeServer
+from relapse.types import JsonMapping
 from relapse.util import Clock
 from relapse.util.stringutils import random_string
-
-from tests.test_utils import FakeResponse
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -257,7 +255,7 @@ class FakeOidcServer:
             token: If True, makes the token endpoint return a 500 error.
             userinfo: If True, makes the userinfo endpoint return a 500 error.
         """
-        buggy = FakeResponse(code=500, body=b"Internal server error")
+        buggy = httpx.Response(status_code=500, content=b"Internal server error")
 
         patches = {}
         if jwks:
@@ -275,30 +273,36 @@ class FakeOidcServer:
         self,
         method: str,
         uri: str,
-        data: bytes | None = None,
-        headers: Headers | None = None,
-    ) -> IResponse:
+        params: Mapping[str, str | list[str]] | None = None,
+        content: bytes | None = None,
+        json: JsonMapping | None = None,
+        data: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | httpx.Headers | None = None,
+    ) -> httpx.Response:
         """The override of the SimpleHttpClient#request() method"""
         access_token: str | None = None
 
         if headers is None:
-            headers = Headers()
+            headers = {}
 
         # Try to find the access token in the headers if any
-        auth_headers = headers.getRawHeaders(b"Authorization")
+        auth_headers = headers.get("Authorization")
         if auth_headers:
-            parts = auth_headers[0].split(b" ")
-            if parts[0] == b"Bearer" and len(parts) == 2:
-                access_token = parts[1].decode("ascii")
+            parts = auth_headers.split(" ")
+            if parts[0] == "Bearer" and len(parts) == 2:
+                access_token = parts[1]
 
         if method == "POST":
             # If the method is POST, assume it has an url-encoded body
-            if data is None or headers.getRawHeaders(b"Content-Type") != [
-                b"application/x-www-form-urlencoded"
-            ]:
-                return FakeResponse.json(code=400, payload={"error": "invalid_request"})
+            if (
+                content is None
+                or headers.get("Content-Type") != "application/x-www-form-urlencoded"
+            ):
+                return httpx.Response(
+                    status_code=400, json={"error": "invalid_request"}
+                )
 
-            params = parse_qs(data.decode("utf-8"))
+            params = parse_qs(content.decode("utf-8"))
 
             if uri == self.token_endpoint:
                 # Even though this endpoint should be protected, this does not check
@@ -314,36 +318,36 @@ class FakeOidcServer:
             elif uri == self.userinfo_endpoint:
                 return self.get_userinfo_handler(access_token=access_token)
 
-        return FakeResponse(code=404, body=b"404 not found")
+        return httpx.Response(status_code=404, content=b"404 not found")
 
     # Request handlers
-    def _get_jwks_handler(self) -> IResponse:
+    def _get_jwks_handler(self) -> httpx.Response:
         """Handles requests to the JWKS URI."""
-        return FakeResponse.json(payload=self.get_jwks())
+        return httpx.Response(status_code=200, json=self.get_jwks())
 
-    def _get_metadata_handler(self) -> IResponse:
+    def _get_metadata_handler(self) -> httpx.Response:
         """Handles requests to the OIDC well-known document."""
-        return FakeResponse.json(payload=self.get_metadata())
+        return httpx.Response(status_code=200, json=self.get_metadata())
 
-    def _get_userinfo_handler(self, access_token: str | None) -> IResponse:
+    def _get_userinfo_handler(self, access_token: str | None) -> httpx.Response:
         """Handles requests to the userinfo endpoint."""
         if access_token is None:
-            return FakeResponse(code=401)
+            return httpx.Response(status_code=401)
         user_info = self.get_userinfo(access_token)
         if user_info is None:
-            return FakeResponse(code=401)
+            return httpx.Response(status_code=401)
 
-        return FakeResponse.json(payload=user_info)
+        return httpx.Response(status_code=200, json=user_info)
 
-    def _post_token_handler(self, params: dict[str, list[str]]) -> IResponse:
+    def _post_token_handler(self, params: dict[str, list[str]]) -> httpx.Response:
         """Handles requests to the token endpoint."""
         code = params.get("code", [])
 
         if len(code) != 1:
-            return FakeResponse.json(code=400, payload={"error": "invalid_request"})
+            return httpx.Response(status_code=400, json={"error": "invalid_request"})
 
         grant = self.exchange_code(code=code[0])
         if grant is None:
-            return FakeResponse.json(code=400, payload={"error": "invalid_grant"})
+            return httpx.Response(status_code=400, json={"error": "invalid_grant"})
 
-        return FakeResponse.json(payload=grant)
+        return httpx.Response(status_code=200, json=grant)

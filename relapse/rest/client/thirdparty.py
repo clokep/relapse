@@ -86,7 +86,9 @@ class ThirdPartyUserServlet(RestServlet):
         fields.pop(b"access_token", None)
 
         results = await self.appservice_handler.query_3pe(
-            ThirdPartyEntityKind.USER, protocol, fields
+            ThirdPartyEntityKind.USER,
+            protocol,
+            {k.decode("utf8"): v[0].decode("utf8") for k, v in fields.items()},
         )
 
         return 200, results
@@ -110,7 +112,9 @@ class ThirdPartyLocationServlet(RestServlet):
         fields.pop(b"access_token", None)
 
         results = await self.appservice_handler.query_3pe(
-            ThirdPartyEntityKind.LOCATION, protocol, fields
+            ThirdPartyEntityKind.LOCATION,
+            protocol,
+            {k.decode("utf8"): v[0].decode("utf8") for k, v in fields.items()},
         )
 
         return 200, results

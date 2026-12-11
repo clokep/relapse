@@ -116,7 +116,7 @@ class ApplicationServiceApi(SimpleHttpClient):
             hs.get_clock(), "as_protocol_meta", timeout_ms=HOUR_IN_MS
         )
 
-    def _get_headers(self, service: "ApplicationService") -> dict[bytes, list[bytes]]:
+    def _get_headers(self, service: "ApplicationService") -> dict[str, str]:
         """This makes sure we have always the auth header and opentracing headers set."""
 
         # This is also ensured before in the functions. However this is needed to please
@@ -125,7 +125,7 @@ class ApplicationServiceApi(SimpleHttpClient):
 
         headers = {b"Authorization": [b"Bearer " + service.hs_token.encode("ascii")]}
         opentracing.inject_header_dict(headers, check_destination=False)
-        return headers
+        return {h.decode("utf8"): v[0].decode("utf8") for h, v in headers.items()}
 
     async def query_user(self, service: "ApplicationService", user_id: str) -> bool:
         if service.url is None:
@@ -186,7 +186,7 @@ class ApplicationServiceApi(SimpleHttpClient):
         service: "ApplicationService",
         kind: str,
         protocol: str,
-        fields: dict[bytes, list[bytes]],
+        fields: dict[str, str],
     ) -> list[JsonDict]:
         if kind == ThirdPartyEntityKind.USER:
             required_field = "userid"
@@ -201,11 +201,11 @@ class ApplicationServiceApi(SimpleHttpClient):
         assert service.hs_token is not None
 
         try:
-            args: Mapping[bytes, list[bytes] | str] = fields
+            args: Mapping[str, str] = fields
             if self.config.use_appservice_legacy_authorization:
                 args = {
                     **fields,
-                    b"access_token": service.hs_token,
+                    "access_token": service.hs_token,
                 }
 
             response = await self.get_json(

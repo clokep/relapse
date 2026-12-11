@@ -22,9 +22,6 @@ from authlib.oauth2.rfc7662 import IntrospectionToken
 from authlib.oidc.discovery import OpenIDProviderMetadata, get_well_known_url
 from prometheus_client import Histogram
 
-from twisted.web.client import readBody
-from twisted.web.http_headers import Headers
-
 from relapse.api.auth.base import BaseAuth
 from relapse.api.errors import (
     AuthError,
@@ -35,9 +32,7 @@ from relapse.api.errors import (
     StoreError,
 )
 from relapse.http.site import RelapseRequest
-from relapse.logging.context import make_deferred_yieldable
 from relapse.types import Requester, UserID, create_requester
-from relapse.util import json_decoder
 from relapse.util.caches.cached_call import RetryOnExceptionCachedCall
 
 if TYPE_CHECKING:
@@ -154,9 +149,8 @@ class MSC3861DelegatedAuth(BaseAuth):
         """
         metadata = await self._issuer_metadata.get()
         introspection_endpoint = metadata.get("introspection_endpoint")
-        raw_headers: dict[str, str] = {
+        headers: dict[str, str] = {
             "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": str(self._http_client.user_agent, "utf-8"),
             "Accept": "application/json",
         }
 
@@ -164,10 +158,9 @@ class MSC3861DelegatedAuth(BaseAuth):
         body = urlencode(args, True)
 
         # Fill the body/headers with credentials
-        uri, raw_headers, body = self._client_auth.prepare(
-            method="POST", uri=introspection_endpoint, headers=raw_headers, body=body
+        uri, headers, body = self._client_auth.prepare(
+            method="POST", uri=introspection_endpoint, headers=headers, body=body
         )
-        headers = Headers({k: [v] for (k, v) in raw_headers.items()})
 
         # Do the actual request
         # We're not using the SimpleHttpClient util methods as we don't want to
@@ -178,29 +171,25 @@ class MSC3861DelegatedAuth(BaseAuth):
             response = await self._http_client.request(
                 method="POST",
                 uri=uri,
-                data=body.encode("utf-8"),
+                content=body.encode("utf-8"),
                 headers=headers,
             )
-
-            resp_body = await make_deferred_yieldable(readBody(response))
         except Exception:
             end_time = self._clock.time()
             introspection_response_timer.labels("ERR").observe(end_time - start_time)
             raise
 
         end_time = self._clock.time()
-        introspection_response_timer.labels(response.code).observe(
+        introspection_response_timer.labels(response.status_code).observe(
             end_time - start_time
         )
 
-        if response.code < 200 or response.code >= 300:
+        if response.status_code < 200 or response.status_code >= 300:
             raise HttpResponseException(
-                response.code,
-                response.phrase.decode("ascii", errors="replace"),
-                resp_body,
+                response.status_code, response.reason_phrase, response.content
             )
 
-        resp = json_decoder.decode(resp_body.decode("utf-8"))
+        resp = response.json()
 
         if not isinstance(resp, dict):
             raise ValueError(
