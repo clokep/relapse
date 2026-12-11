@@ -213,7 +213,7 @@ oidc = ["authlib>=0.15.1"]
 # `contrib/systemd/log_config.yaml`.
 systemd = ["systemd-python>=231"]
 url_preview = ["beautifulsoup4>=4.13.0"]
-sentry = ["sentry-sdk>=0.7.2"]
+sentry = ["sentry-sdk>=3.0.2"]
 opentracing = ["jaeger-client>=4.8.0", "opentracing>=2.2.0"]
 jwt = ["authlib>=0.15.1"]
 # hiredis is not a *strict* dependency, but it makes things much faster.
@@ -248,7 +248,7 @@ all = [
     # url-preview
     "beautifulsoup4>=4.13.0",
     # sentry
-    "sentry-sdk>=0.7.2",
+    "sentry-sdk>=3.0.2",
     # opentracing
     "jaeger-client>=4.8.0",
     "opentracing>=2.2.0",
