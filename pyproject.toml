@@ -323,6 +323,7 @@ types-setuptools = ">=82.0.0.20260408"
 # identifiers. trial really does not like this when running with multiple workers.
 parameterized = ">=0.7.4"
 idna = ">=3.10"
+respx = ">=0.22.0"
 
 # The following are used by the release script
 click = ">=8.1.3"

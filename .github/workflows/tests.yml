@@ -168,7 +168,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           # We want to make use of type hints in optional dependencies too.
-          extras: all test
+          extras: all
           # We have seen odd mypy failures that were resolved when we started
           # installing the project again:
           # https://github.com/matrix-org/synapse/pull/15376#issuecomment-1498983775
