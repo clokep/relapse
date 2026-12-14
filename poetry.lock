@@ -3604,7 +3604,7 @@ develop = false
 
 [package.dependencies]
 PyOpenSSL = ">=26.3.0"
-Twisted = ">=22.0"
+Twisted = {version = ">=24.11", extras = ["tls"]}
 
 [package.extras]
 dev = ["mypy (>=2.4,<2.5)", "mypy-zope (>=1.0,<1.1)", "pyhamcrest", "pytest (>=9.0,<10.0)", "ruff (>=0.17)", "types-pyOpenSSL (>=24.1.0)"]
@@ -3613,7 +3613,7 @@ dev = ["mypy (>=2.4,<2.5)", "mypy-zope (>=1.0,<1.1)", "pyhamcrest", "pytest (>=9
 type = "git"
 url = "https://github.com/clokep/txasyncio"
 reference = "HEAD"
-resolved_reference = "49b80e9252fb70507c84be356a20b4fb7771012c"
+resolved_reference = "7fb3f1c74fa1eab978a4b15dcc727d3b00281230"
 
 [[package]]
 name = "txredisapi"
