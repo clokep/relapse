@@ -3613,7 +3613,7 @@ dev = ["mypy (>=2.4,<2.5)", "mypy-zope (>=1.0,<1.1)", "pyhamcrest", "pytest (>=9
 type = "git"
 url = "https://github.com/clokep/txasyncio"
 reference = "HEAD"
-resolved_reference = "7fb3f1c74fa1eab978a4b15dcc727d3b00281230"
+resolved_reference = "bebc4205993b62e76d1f3535fd14853d75721c75"
 
 [[package]]
 name = "txredisapi"
