@@ -45,10 +45,15 @@ class ReplicationTransport(httpx.AsyncBaseTransport):
         location_config = self.instance_map[worker_name]
         if isinstance(location_config, InstanceTcpLocationConfig):
             scheme = "https" if location_config.tls else "http"
+            request.url = request.url.copy_with(
+                scheme=scheme,
+                host=location_config.host,
+                port=location_config.port,
+            )
         else:
-            scheme = "http"
-
-        request.url = request.url.copy_with(scheme=scheme)
+            # For Unix sockets, httpx connects via the UDS configured in
+            # self.transport_map, so host/port don't matter for the connection.
+            request.url = request.url.copy_with(scheme="http")
 
         transport = self.transport_map[worker_name]
         return await transport.handle_async_request(request)
