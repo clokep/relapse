@@ -15,11 +15,13 @@ import abc
 import codecs
 import logging
 import random
+import ssl
 import sys
 import urllib.parse
+from collections import defaultdict
 from collections.abc import Callable
 from http import HTTPStatus
-from io import BytesIO, StringIO
+from io import StringIO
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -33,18 +35,15 @@ from typing import (
 )
 
 import attr
-import treq
+import httpx
 from canonicaljson import encode_canonical_json
+from httpx_secure import SSRFProtectionError, httpx_ssrf_protection
 from prometheus_client import Counter
 from signedjson.sign import sign_json
 
 from twisted.internet import defer
-from twisted.internet.error import DNSLookupError
 from twisted.internet.interfaces import IReactorTime
-from twisted.internet.task import Cooperator
 from twisted.web.client import ResponseFailed
-from twisted.web.http_headers import Headers
-from twisted.web.iweb import IBodyProducer, IResponse
 
 import relapse.metrics
 import relapse.util.retryutils
@@ -55,24 +54,22 @@ from relapse.api.errors import (
     RelapseError,
     RequestSendFailed,
 )
-from relapse.crypto.context_factory import FederationPolicyForHTTPS
-from relapse.http import QuieterFileBodyProducer
 from relapse.http.client import (
-    BlocklistingAgentWrapper,
+    BlocklistValidator,
     BodyExceededMaxSize,
     ByteWriteable,
-    _make_scheduler,
     encode_query_args,
     read_body_with_max_size,
 )
-from relapse.http.federation.matrix_federation_agent import MatrixFederationAgent
+from relapse.http.federation.federation_transport import FederationTransport
+from relapse.http.federation.srv_resolver import SrvResolver
+from relapse.http.federation.well_known_resolver import WellKnownResolver
 from relapse.http.types import QueryParams
 from relapse.logging import opentracing
-from relapse.logging.context import make_deferred_yieldable, run_in_background
 from relapse.logging.opentracing import set_tag, start_active_span, tags
 from relapse.types import JsonDict
 from relapse.util import json_decoder
-from relapse.util.async_helpers import AwakenableSleeper, timeout_deferred
+from relapse.util.async_helpers import AwakenableSleeper, schedule_coro
 from relapse.util.metrics import Measure
 from relapse.util.stringutils import parse_and_validate_server_name
 
@@ -249,9 +246,8 @@ class LegacyJsonSendParser(_BaseJsonParser[tuple[int, JsonDict]]):
 
 async def _handle_response(
     reactor: IReactorTime,
-    timeout_sec: float,
     request: MatrixFederationRequest,
-    response: IResponse,
+    response: httpx.Response,
     start_ms: int,
     parser: ByteParser[T],
 ) -> T:
@@ -260,7 +256,6 @@ async def _handle_response(
 
     Args:
         reactor: twisted reactor, for the timeout
-        timeout_sec: number of seconds to wait for response to complete
         request: the request that triggered the response
         response: response to the request
         start_ms: Timestamp when request was made
@@ -276,10 +271,7 @@ async def _handle_response(
     try:
         check_content_type_is(response.headers, parser.CONTENT_TYPE)
 
-        d = read_body_with_max_size(response, parser, max_response_size)
-        d = timeout_deferred(d, timeout=timeout_sec, reactor=reactor)
-
-        length = await make_deferred_yieldable(d)
+        length = await read_body_with_max_size(response, parser, max_response_size)
 
         finished = True
         value = parser.finish()
@@ -348,8 +340,8 @@ async def _handle_response(
         "{%s} [%s] Completed request: %d %s in %.2f secs, got %d bytes - %s %s",
         request.txn_id,
         request.destination,
-        response.code,
-        response.phrase.decode("ascii", errors="replace"),
+        response.status_code,
+        response.reason_phrase,
         time_taken_secs,
         length,
         request.method,
@@ -375,14 +367,13 @@ class MatrixFederationHttpClient:
     protocol. Send client certificates and signs requests.
 
     Attributes:
-        agent (twisted.web.client.Agent): The twisted Agent used to send the
-            requests.
+        client: The underlying HTTP client used to send the requests.
     """
 
     def __init__(
         self,
         hs: "HomeServer",
-        tls_client_options_factory: FederationPolicyForHTTPS | None,
+        verify: ssl.SSLContext | str | bool,
     ):
         self.hs = hs
         self.signing_key = hs.signing_key
@@ -394,24 +385,40 @@ class MatrixFederationHttpClient:
         if hs.config.server.user_agent_suffix:
             user_agent = f"{user_agent} {hs.config.server.user_agent_suffix}"
 
-        federation_agent = MatrixFederationAgent(
-            self.reactor,
-            tls_client_options_factory,
-            user_agent.encode("ascii"),
-            hs.config.server.ip_range_allowlist,
-            hs.config.server.ip_range_blocklist,
+        # Install SSRF with the given IP blocklist.
+        validator = BlocklistValidator(
+            ip_blocklist=hs.config.server.ip_range_blocklist,
+            ip_allowlist=hs.config.server.ip_range_allowlist,
         )
 
-        # Use a BlocklistingAgentWrapper to prevent circumventing the IP
-        # blocking via IP literals in server names
-        self.agent = BlocklistingAgentWrapper(
-            federation_agent,
-            ip_blocklist=hs.config.server.ip_range_blocklist,
+        limits = httpx.Limits(
+            max_keepalive_connections=5,
+            keepalive_expiry=2 * 60,
+        )
+
+        # XXX Should we enable check_globally_reachable?
+        inner_client = httpx_ssrf_protection(
+            httpx.AsyncClient(
+                headers={"User-Agent": hs.version_string},
+                limits=limits,
+                verify=verify,
+            ),
+            check_globally_reachable=False,
+            custom_validator=validator.validate_ip,
+        )
+        mounts = {
+            "matrix-federation://": FederationTransport(
+                SrvResolver(),
+                WellKnownResolver(hs.get_reactor(), user_agent),
+                inner_client,
+            )
+        }
+        self.client = httpx.AsyncClient(
+            mounts=mounts,
         )
 
         self.clock = hs.get_clock()
         self._store = hs.get_datastores().main
-        self.version_string_bytes = hs.version_string.encode("ascii")
         self.default_timeout_seconds = hs.config.federation.client_timeout_ms / 1000
 
         self.max_long_retry_delay_seconds = (
@@ -422,8 +429,6 @@ class MatrixFederationHttpClient:
         )
         self.max_long_retries = hs.config.federation.max_long_retries
         self.max_short_retries = hs.config.federation.max_short_retries
-
-        self._cooperator = Cooperator(scheduler=_make_scheduler(self.reactor))
 
         self._sleeper = AwakenableSleeper(self.reactor)
 
@@ -437,7 +442,7 @@ class MatrixFederationHttpClient:
         request: MatrixFederationRequest,
         try_trailing_slash_on_400: bool = False,
         **send_request_args: Any,
-    ) -> IResponse:
+    ) -> httpx.Response:
         """Wrapper for _send_request which can optionally retry the request
         upon receiving a combination of a 400 HTTP response code and a
         'M_UNRECOGNIZED' errcode. This is a workaround for Relapse <= v0.99.3
@@ -490,7 +495,7 @@ class MatrixFederationHttpClient:
         backoff_on_404: bool = False,
         backoff_on_all_error_codes: bool = False,
         follow_redirects: bool = False,
-    ) -> IResponse:
+    ) -> httpx.Response:
         """
         Sends a request to the given server.
 
@@ -598,8 +603,9 @@ class MatrixFederationHttpClient:
         # Inject the span into the headers
         headers_dict: dict[bytes, list[bytes]] = {}
         opentracing.inject_header_dict(headers_dict, request.destination)
-
-        headers_dict[b"User-Agent"] = [self.version_string_bytes]
+        headers = [
+            (h.decode("utf8"), v[0].decode("utf8")) for h, v in headers_dict.items()
+        ]
 
         with limiter, scope:
             # XXX: Would be much nicer to retry only at the transaction-layer
@@ -620,21 +626,18 @@ class MatrixFederationHttpClient:
                 try:
                     json = request.get_json()
                     if json:
-                        headers_dict[b"Content-Type"] = [b"application/json"]
+                        headers.append(("Content-Type", "application/json"))
                         auth_headers = self.build_auth_headers(
                             destination_bytes, method_bytes, url_to_sign_bytes, json
                         )
                         data = encode_canonical_json(json)
-                        producer: IBodyProducer | None = QuieterFileBodyProducer(
-                            BytesIO(data), cooperator=self._cooperator
-                        )
                     else:
-                        producer = None
                         auth_headers = self.build_auth_headers(
                             destination_bytes, method_bytes, url_to_sign_bytes
                         )
+                        data = None
 
-                    headers_dict[b"Authorization"] = auth_headers
+                    headers.extend(("Authorization", h) for h in auth_headers)
 
                     logger.debug(
                         "{%s} [%s] Sending request: %s %s; timeout %fs",
@@ -649,88 +652,44 @@ class MatrixFederationHttpClient:
 
                     try:
                         with Measure(self.clock, "outbound_request"):
-                            # we don't want all the fancy cookie and redirect handling
-                            # that treq.request gives: just use the raw Agent.
-
-                            # To preserve the logging context, the timeout is treated
-                            # in a similar way to `defer.gatherResults`:
-                            # * Each logging context-preserving fork is wrapped in
-                            #   `run_in_background`. In this case there is only one,
-                            #   since the timeout fork is not logging-context aware.
-                            # * The `Deferred` that joins the forks back together is
-                            #   wrapped in `make_deferred_yieldable` to restore the
-                            #   logging context regardless of the path taken.
-                            request_deferred = run_in_background(
-                                self.agent.request,
-                                method_bytes,
-                                url_bytes,
-                                headers=Headers(headers_dict),
-                                bodyProducer=producer,
+                            response = await schedule_coro(
+                                self.client.request(
+                                    request.method,
+                                    request.uri.decode("ascii"),
+                                    headers=headers,
+                                    content=data,
+                                    follow_redirects=follow_redirects,
+                                    timeout=_sec_timeout,
+                                )
                             )
-                            request_deferred = timeout_deferred(
-                                request_deferred,
-                                timeout=_sec_timeout,
-                                reactor=self.reactor,
-                            )
-
-                            response = await make_deferred_yieldable(request_deferred)
-                    except DNSLookupError as e:
+                    except httpx.ConnectError as e:
+                        # This might be from DNS failure or other connection issues.
                         raise RequestSendFailed(e, can_retry=retry_on_dns_fail) from e
+                    except SSRFProtectionError as e:
+                        raise RequestSendFailed(e, can_retry=False) from e
                     except Exception as e:
                         raise RequestSendFailed(e, can_retry=True) from e
 
                     incoming_responses_counter.labels(
-                        request.method, response.code
+                        request.method, response.status_code
                     ).inc()
 
-                    set_tag(tags.HTTP_STATUS_CODE, response.code)
-                    response_phrase = response.phrase.decode("ascii", errors="replace")
+                    set_tag(tags.HTTP_STATUS_CODE, response.status_code)
+                    response_phrase = response.reason_phrase
 
-                    if 200 <= response.code < 300:
-                        logger.debug(
-                            "{%s} [%s] Got response headers: %d %s",
-                            request.txn_id,
-                            request.destination,
-                            response.code,
-                            response_phrase,
-                        )
-                    elif (
-                        response.code in (307, 308)
-                        and follow_redirects
-                        and response.headers.hasHeader("Location")
-                    ):
-                        # The Location header *might* be relative so resolve it.
-                        location = response.headers.getRawHeaders(b"Location")[0]
-                        new_uri = urllib.parse.urljoin(request.uri, location)
-
-                        return await self._send_request(
-                            attr.evolve(request, uri=new_uri, generate_uri=False),
-                            retry_on_dns_fail,
-                            timeout,
-                            long_retries,
-                            ignore_backoff,
-                            backoff_on_404,
-                            backoff_on_all_error_codes,
-                            # Do not continue following redirects.
-                            follow_redirects=False,
-                        )
-                    else:
-                        logger.info(
-                            "{%s} [%s] Got response headers: %d %s",
-                            request.txn_id,
-                            request.destination,
-                            response.code,
-                            response_phrase,
-                        )
+                    logger.info(
+                        "{%s} [%s] Got response headers: %d %s",
+                        request.txn_id,
+                        request.destination,
+                        response.status_code,
+                        response_phrase,
+                    )
+                    if response.status_code < 200 or response.status_code >= 300:
                         # :'(
                         # Update transactions table?
-                        d = treq.content(response)
-                        d = timeout_deferred(
-                            d, timeout=_sec_timeout, reactor=self.reactor
-                        )
 
                         try:
-                            body = await make_deferred_yieldable(d)
+                            body = response.content
                         except Exception as e:
                             # Eh, we're already going to raise an exception so lets
                             # ignore if this fails.
@@ -745,13 +704,16 @@ class MatrixFederationHttpClient:
                             body = b""
 
                         exc = HttpResponseException(
-                            response.code, response_phrase, body
+                            response.status_code, response_phrase, body
                         )
 
                         # Retry if the error is a 5xx or a 429 (Too Many
                         # Requests), otherwise just raise a standard
                         # `HttpResponseException`
-                        if 500 <= response.code < 600 or response.code == 429:
+                        if (
+                            500 <= response.status_code < 600
+                            or response.status_code == 429
+                        ):
                             raise RequestSendFailed(exc, can_retry=True) from exc
                         else:
                             raise exc
@@ -823,9 +785,10 @@ class MatrixFederationHttpClient:
         url_bytes: bytes,
         content: JsonDict | None = None,
         destination_is: bytes | None = None,
-    ) -> list[bytes]:
+    ) -> list[str]:
         """
         Builds the Authorization headers for a federation request
+
         Args:
             destination: The destination homeserver of the request.
                 May be None if the destination is an identity server, in which case
@@ -862,20 +825,11 @@ class MatrixFederationHttpClient:
 
         request = sign_json(request, self.server_name, self.signing_key)
 
-        auth_headers = []
-
-        for key, sig in request["signatures"][self.server_name].items():
-            auth_headers.append(
-                (
-                    'X-Matrix origin="{}",key="{}",sig="{}",destination="{}"'.format(
-                        self.server_name,
-                        key,
-                        sig,
-                        request.get("destination") or request["destination_is"],
-                    )
-                ).encode("ascii")
-            )
-        return auth_headers
+        destination_str = request.get("destination") or request["destination_is"]
+        return [
+            f'X-Matrix origin="{self.server_name}",key="{key}",sig="{sig}",destination="{destination_str}"'
+            for key, sig in request["signatures"][self.server_name].items()
+        ]
 
     @overload
     async def put_json(
@@ -1006,12 +960,7 @@ class MatrixFederationHttpClient:
             parser = cast(ByteParser[T], JsonParser())
 
         body = await _handle_response(
-            self.reactor,
-            _sec_timeout,
-            request,
-            response,
-            start_ms,
-            parser=parser,
+            self.reactor, request, response, start_ms, parser=parser
         )
 
         return body
@@ -1084,7 +1033,7 @@ class MatrixFederationHttpClient:
             _sec_timeout = self.default_timeout_seconds
 
         body = await _handle_response(
-            self.reactor, _sec_timeout, request, response, start_ms, parser=JsonParser()
+            self.reactor, request, response, start_ms, parser=JsonParser()
         )
         return body
 
@@ -1193,7 +1142,7 @@ class MatrixFederationHttpClient:
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
         parser: Literal[None] = None,
-    ) -> tuple[JsonDict, dict[bytes, list[bytes]]]: ...
+    ) -> tuple[JsonDict, dict[str, list[str]]]: ...
 
     @overload
     async def get_json_with_headers(
@@ -1206,7 +1155,7 @@ class MatrixFederationHttpClient:
         ignore_backoff: bool = ...,
         try_trailing_slash_on_400: bool = ...,
         parser: ByteParser[T] = ...,
-    ) -> tuple[T, dict[bytes, list[bytes]]]: ...
+    ) -> tuple[T, dict[str, list[str]]]: ...
 
     async def get_json_with_headers(
         self,
@@ -1218,7 +1167,7 @@ class MatrixFederationHttpClient:
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
         parser: ByteParser[T] | None = None,
-    ) -> tuple[JsonDict | T, dict[bytes, list[bytes]]]:
+    ) -> tuple[JsonDict | T, dict[str, list[str]]]:
         """GETs some json from the given host homeserver and path
 
         Args:
@@ -1279,7 +1228,9 @@ class MatrixFederationHttpClient:
             timeout=timeout,
         )
 
-        headers = dict(response.headers.getAllRawHeaders())
+        headers = defaultdict(list)
+        for key, value in response.headers.multi_items():
+            headers[key].append(value)
 
         if timeout is not None:
             _sec_timeout = timeout / 1000
@@ -1290,12 +1241,7 @@ class MatrixFederationHttpClient:
             parser = cast(ByteParser[T], JsonParser())
 
         body = await _handle_response(
-            self.reactor,
-            _sec_timeout,
-            request,
-            response,
-            start_ms,
-            parser=parser,
+            self.reactor, request, response, start_ms, parser=parser
         )
 
         return body, headers
@@ -1363,7 +1309,7 @@ class MatrixFederationHttpClient:
             _sec_timeout = self.default_timeout_seconds
 
         body = await _handle_response(
-            self.reactor, _sec_timeout, request, response, start_ms, parser=JsonParser()
+            self.reactor, request, response, start_ms, parser=JsonParser()
         )
         return body
 
@@ -1377,7 +1323,7 @@ class MatrixFederationHttpClient:
         max_size: int | None = None,
         ignore_backoff: bool = False,
         follow_redirects: bool = False,
-    ) -> tuple[int, dict[bytes, list[bytes]]]:
+    ) -> tuple[int, httpx.Headers]:
         """GETs a file from a given homeserver
         Args:
             destination: The remote server to send the HTTP request to.
@@ -1414,12 +1360,8 @@ class MatrixFederationHttpClient:
             follow_redirects=follow_redirects,
         )
 
-        headers = dict(response.headers.getAllRawHeaders())
-
         try:
-            d = read_body_with_max_size(response, output_stream, max_size)
-            d.addTimeout(self.default_timeout_seconds, self.reactor)
-            length = await make_deferred_yieldable(d)
+            length = await read_body_with_max_size(response, output_stream, max_size)
         except BodyExceededMaxSize:
             msg = f"Requested file is too large > {max_size!r} bytes"
             logger.warning(
@@ -1459,13 +1401,13 @@ class MatrixFederationHttpClient:
             "{%s} [%s] Completed: %d %s [%d bytes] %s %s",
             request.txn_id,
             request.destination,
-            response.code,
-            response.phrase.decode("ascii", errors="replace"),
+            response.status_code,
+            response.reason_phrase,
             length,
             request.method,
             request.uri.decode("ascii"),
         )
-        return length, headers
+        return length, response.headers
 
 
 def _flatten_response_never_received(e: BaseException) -> str:
@@ -1479,10 +1421,10 @@ def _flatten_response_never_received(e: BaseException) -> str:
         return repr(e)
 
 
-def check_content_type_is(headers: Headers, expected_content_type: str) -> None:
+def check_content_type_is(headers: httpx.Headers, expected_content_type: str) -> None:
     """
     Check that a set of HTTP headers have a Content-Type header, and that it
-    is the expected value..
+    is the expected value.
 
     Args:
         headers: headers to check
@@ -1491,8 +1433,8 @@ def check_content_type_is(headers: Headers, expected_content_type: str) -> None:
         RequestSendFailed: if the Content-Type header is missing or doesn't match
 
     """
-    content_type_headers = headers.getRawHeaders("Content-Type")
-    if content_type_headers is None:
+    content_type_headers = headers.get_list("Content-Type")
+    if not content_type_headers:
         raise RequestSendFailed(
             RuntimeError("No Content-Type header received from remote server"),
             can_retry=False,

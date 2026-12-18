@@ -23,12 +23,14 @@ import functools
 import logging
 import os
 import re
+import ssl
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
+import truststore
+
 from twisted.internet.interfaces import IOpenSSLContextFactory
 from twisted.internet.tcp import Port
-from twisted.web.iweb import IPolicyForHTTPS
 from twisted.web.resource import Resource
 
 import relapse
@@ -43,8 +45,6 @@ from relapse.appservice.scheduler import ApplicationServiceScheduler
 from relapse.config import ConfigError
 from relapse.config.homeserver import HomeServerConfig
 from relapse.config.server import HttpResourceConfig, ListenerConfig
-from relapse.crypto import context_factory
-from relapse.crypto.context_factory import RegularPolicyForHTTPS
 from relapse.crypto.keyring import Keyring
 from relapse.events.builder import EventBuilderFactory
 from relapse.events.presence_router import PresenceRouter
@@ -112,15 +112,11 @@ from relapse.handlers.typing import FollowerTypingHandler, TypingWriterHandler
 from relapse.handlers.user_directory import UserDirectoryHandler
 from relapse.handlers.worker_lock import WorkerLocksHandler
 from relapse.http.client import (
-    InsecureInterceptableContextFactory,
     ReplicationClient,
     SimpleHttpClient,
 )
-from relapse.http.matrixfederationclient import MatrixFederationHttpClient
-from relapse.http.server import (
-    JsonResource,
-    OptionsResource,
-)
+from relapse.http.federation_client import MatrixFederationHttpClient
+from relapse.http.server import JsonResource, OptionsResource
 from relapse.http.servlet import RedirectServlet, StaticServlet
 from relapse.media.media_repository import MediaRepository
 from relapse.metrics import RegistryProxy
@@ -555,10 +551,10 @@ class HomeServer(metaclass=abc.ABCMeta):
         return AuthBlocking(self)
 
     @cache_in_self
-    def get_http_client_context_factory(self) -> IPolicyForHTTPS:
+    def get_ssl_context(self) -> ssl.SSLContext | str | bool:
         if self.config.tls.use_insecure_ssl_client_just_for_testing_do_not_use:
-            return InsecureInterceptableContextFactory()
-        return RegularPolicyForHTTPS()
+            return False
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
     @cache_in_self
     def get_simple_http_client(self) -> SimpleHttpClient:
@@ -592,10 +588,22 @@ class HomeServer(metaclass=abc.ABCMeta):
         """
         An HTTP client for federation.
         """
-        tls_client_options_factory = context_factory.FederationPolicyForHTTPS(
-            self.config
-        )
-        return MatrixFederationHttpClient(self, tls_client_options_factory)
+        if self.config.tls.federation_verify_certificates:
+            # Check if we're using a custom list of a CA certificates
+            trust_root_config: ssl.SSLContext | None = (
+                self.config.tls.federation_ca_trust_root
+            )
+            if trust_root_config is None:
+                # Use CA root certs provided by OpenSSL
+                trust_root: ssl.SSLContext | str | bool = truststore.SSLContext(
+                    ssl.PROTOCOL_TLS_CLIENT
+                )
+            else:
+                trust_root = trust_root_config
+        else:
+            trust_root = False
+
+        return MatrixFederationHttpClient(self, trust_root)
 
     @cache_in_self
     def get_replication_client(self) -> ReplicationClient:

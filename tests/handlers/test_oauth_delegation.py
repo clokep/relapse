@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import parse_qs
 
+import httpx
 from signedjson.key import (
     encode_verify_key_base64,
     generate_signing_key,
@@ -27,7 +28,6 @@ from signedjson.sign import sign_json
 
 from twisted.internet.testing import MemoryReactor
 from twisted.web.http_headers import Headers
-from twisted.web.iweb import IResponse
 
 from relapse.api.errors import (
     AuthError,
@@ -42,7 +42,6 @@ from relapse.types import JsonDict, UserID
 from relapse.util import Clock
 
 from tests.server import FakeChannel
-from tests.test_utils import FakeResponse
 from tests.unittest import HomeserverTestCase, override_config, skip_unless
 from tests.utils import HAS_AUTHLIB, checked_cast, mock_getRawHeaders
 
@@ -129,7 +128,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
 
     def _assertParams(self) -> None:
         """Assert that the request parameters are correct."""
-        params = parse_qs(self.http_client.request.call_args[1]["data"].decode("utf-8"))
+        params = parse_qs(
+            self.http_client.request.call_args[1]["content"].decode("utf-8")
+        )
         self.assertEqual(params["token"], ["mockAccessToken"])
         self.assertEqual(params["client_id"], [CLIENT_ID])
         self.assertEqual(params["client_secret"], [CLIENT_SECRET])
@@ -138,9 +139,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a 403 where the token is inactive."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={"active": False},
+            return_value=httpx.Response(
+                status_code=200,
+                json={"active": False},
             )
         )
         request = Mock(args={})
@@ -149,7 +150,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         self.get_failure(self.auth.get_user_by_req(request), InvalidClientTokenError)
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
 
@@ -157,9 +158,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a 403 where no scope is given."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={"active": True},
+            return_value=httpx.Response(
+                status_code=200,
+                json={"active": True},
             )
         )
         request = Mock(args={})
@@ -168,7 +169,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         self.get_failure(self.auth.get_user_by_req(request), InvalidClientTokenError)
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
 
@@ -176,9 +177,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a 500 when no subject is present."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={"active": True, "scope": " ".join([MATRIX_USER_SCOPE])},
+            return_value=httpx.Response(
+                status_code=200,
+                json={"active": True, "scope": " ".join([MATRIX_USER_SCOPE])},
             )
         )
         request = Mock(args={})
@@ -187,7 +188,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         self.get_failure(self.auth.get_user_by_req(request), InvalidClientTokenError)
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
 
@@ -195,9 +196,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a 500 when no subject is present."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_DEVICE_SCOPE]),
@@ -210,7 +211,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         self.get_failure(self.auth.get_user_by_req(request), InvalidClientTokenError)
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
 
@@ -218,9 +219,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should raise when the scope has admin right but not user."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([RELAPSE_ADMIN_SCOPE]),
@@ -234,7 +235,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         self.get_failure(self.auth.get_user_by_req(request), InvalidClientTokenError)
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
 
@@ -242,9 +243,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a requester with admin rights."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([RELAPSE_ADMIN_SCOPE, MATRIX_USER_SCOPE]),
@@ -258,7 +259,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         requester = self.get_success(self.auth.get_user_by_req(request))
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(requester.user.to_string(), f"@{USERNAME}:{SERVER_NAME}")
@@ -270,9 +271,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should resolve to the most permissive scope."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join(
@@ -288,7 +289,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         requester = self.get_success(self.auth.get_user_by_req(request))
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(requester.user.to_string(), f"@{USERNAME}:{SERVER_NAME}")
@@ -300,9 +301,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a requester with normal user rights."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_USER_SCOPE]),
@@ -316,7 +317,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         requester = self.get_success(self.auth.get_user_by_req(request))
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(requester.user.to_string(), f"@{USERNAME}:{SERVER_NAME}")
@@ -328,9 +329,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a requester with normal user rights and a device ID."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_USER_SCOPE, MATRIX_DEVICE_SCOPE]),
@@ -344,7 +345,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         requester = self.get_success(self.auth.get_user_by_req(request))
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(requester.user.to_string(), f"@{USERNAME}:{SERVER_NAME}")
@@ -356,9 +357,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should raise an error if multiple devices are found in the scope."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join(
@@ -381,9 +382,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return an insufficient scope error."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_GUEST_SCOPE, MATRIX_DEVICE_SCOPE]),
@@ -399,7 +400,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         )
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(
@@ -411,9 +412,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """The handler should return a requester with guest user rights and a device ID."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_GUEST_SCOPE, MATRIX_DEVICE_SCOPE]),
@@ -429,7 +430,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         )
         self.http_client.get_json.assert_called_once_with(WELL_KNOWN)
         self.http_client.request.assert_called_once_with(
-            method="POST", uri=INTROSPECTION_ENDPOINT, data=ANY, headers=ANY
+            method="POST", uri=INTROSPECTION_ENDPOINT, content=ANY, headers=ANY
         )
         self._assertParams()
         self.assertEqual(requester.user.to_string(), f"@{USERNAME}:{SERVER_NAME}")
@@ -445,7 +446,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
 
         # The introspection endpoint is returning an error.
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse(code=500, body=b"Internal Server Error")
+            return_value=httpx.Response(
+                status_code=500, content=b"Internal Server Error"
+            )
         )
         error = self.get_failure(self.auth.get_user_by_req(request), RelapseError)
         self.assertEqual(error.value.code, 503)
@@ -457,8 +460,8 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
 
         # The introspection endpoint does not return a JSON object.
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200, payload=["this is an array", "not an object"]
+            return_value=httpx.Response(
+                status_code=200, json=["this is an array", "not an object"]
             )
         )
         error = self.get_failure(self.auth.get_user_by_req(request), RelapseError)
@@ -466,7 +469,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
 
         # The introspection endpoint does not return valid JSON.
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse(code=200, body=b"this is not valid JSON")
+            return_value=httpx.Response(
+                status_code=200, content=b"this is not valid JSON"
+            )
         )
         error = self.get_failure(self.auth.get_user_by_req(request), RelapseError)
         self.assertEqual(error.value.code, 503)
@@ -492,9 +497,9 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         """Try uploading device keys with OAuth delegation enabled."""
 
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(
-                code=200,
-                payload={
+            return_value=httpx.Response(
+                status_code=200,
+                json={
                     "active": True,
                     "sub": SUBJECT,
                     "scope": " ".join([MATRIX_USER_SCOPE, MATRIX_DEVICE_SCOPE]),
@@ -646,7 +651,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
     async def test_admin_token(self) -> None:
         """The handler should return a requester with admin rights when admin_token is used."""
         self.http_client.request = AsyncMock(
-            return_value=FakeResponse.json(code=200, payload={"active": False}),
+            return_value=httpx.Response(status_code=200, json={"active": False}),
         )
 
         request = Mock(args={})
@@ -677,16 +682,16 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
         async def mock_http_client_request(
             method: str,
             uri: str,
-            data: bytes | None = None,
+            content: bytes | None = None,
             headers: Headers | None = None,
-        ) -> IResponse:
+        ) -> httpx.Response:
             """Mocked auth provider response."""
             assert method == "POST"
-            token = parse_qs(data)[b"token"][0].decode("utf-8")
+            token = parse_qs(content)[b"token"][0].decode("utf-8")
             if token == known_token:
-                return FakeResponse.json(
-                    code=200,
-                    payload={
+                return httpx.Response(
+                    status_code=200,
+                    json={
                         "active": True,
                         "scope": MATRIX_USER_SCOPE,
                         "sub": SUBJECT,
@@ -694,7 +699,7 @@ class MSC3861OAuthDelegation(HomeserverTestCase):
                     },
                 )
 
-            return FakeResponse.json(code=200, payload={"active": False})
+            return httpx.Response(status_code=200, json={"active": False})
 
         self.http_client.request = mock_http_client_request
 

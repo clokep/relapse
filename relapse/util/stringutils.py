@@ -54,14 +54,6 @@ def random_string_with_symbols(length: int) -> str:
     return "".join(secrets.choice(_string_with_symbols) for _ in range(length))
 
 
-def is_ascii(s: bytes) -> bool:
-    try:
-        s.decode("ascii").encode("ascii")
-    except UnicodeError:
-        return False
-    return True
-
-
 def assert_valid_client_secret(client_secret: str) -> None:
     """Validate that a given string matches the client_secret defined by the spec"""
     if (

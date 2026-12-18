@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import attr
+import httpx
 
 from relapse.api.errors import (
     CodeMessageException,
@@ -194,7 +195,7 @@ class IdentityHandler:
 
         bind_data = {"sid": sid, "client_secret": client_secret, "mxid": mxid}
         bind_url = f"https://{id_server}/_matrix/identity/v2/3pid/bind"
-        headers = {"Authorization": create_id_access_token_header(id_access_token)}
+        headers = {"Authorization": f"Bearer {id_access_token}"}
 
         try:
             # Use the blacklisting http client as this call is only to identity servers
@@ -305,7 +306,7 @@ class IdentityHandler:
             content=content,
             destination_is=id_server.encode("ascii"),
         )
-        headers = {b"Authorization": auth_headers}
+        headers = httpx.Headers([("Authorization", header) for header in auth_headers])
 
         try:
             # Use the blacklisting http client as this call is only to identity servers
@@ -639,7 +640,7 @@ class IdentityHandler:
             )
 
         # Authenticate with identity server given the access token from the client
-        headers = {"Authorization": create_id_access_token_header(id_access_token)}
+        headers = {"Authorization": f"Bearer {id_access_token}"}
 
         try:
             lookup_results = await self._http_client.post_json_get_json(
@@ -750,7 +751,7 @@ class IdentityHandler:
             data = await self._http_client.post_json_get_json(
                 url,
                 invite_config,
-                {"Authorization": create_id_access_token_header(id_access_token)},
+                {"Authorization": f"Bearer {id_access_token}"},
             )
         except RequestTimedOutError:
             raise RelapseError(500, "Timed out contacting identity server")
@@ -769,26 +770,6 @@ class IdentityHandler:
             public_keys.append(fallback_public_key)
         display_name = data["display_name"]
         return token, public_keys, fallback_public_key, display_name
-
-
-def create_id_access_token_header(id_access_token: str) -> list[str]:
-    """Create an Authorization header for passing to SimpleHttpClient as the header value
-    of an HTTP request.
-
-    Args:
-        id_access_token: An identity server access token.
-
-    Returns:
-        The ascii-encoded bearer token encased in a list.
-    """
-    # Prefix with Bearer
-    bearer_token = f"Bearer {id_access_token}"
-
-    # Encode headers to standard ascii
-    bearer_token.encode("ascii")
-
-    # Return as a list as that's how SimpleHttpClient takes header values
-    return [bearer_token]
 
 
 class LookupAlgorithm:

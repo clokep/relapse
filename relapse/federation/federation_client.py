@@ -30,6 +30,7 @@ from collections.abc import (
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar
 
 import attr
+import httpx
 from prometheus_client import Counter
 
 from relapse.api.constants import Direction, EventContentFields, EventTypes, Membership
@@ -67,7 +68,7 @@ from relapse.federation.federation_client_helpers import (
 )
 from relapse.federation.units import Transaction
 from relapse.http.client import is_unknown_endpoint
-from relapse.http.matrixfederationclient import LegacyJsonSendParser
+from relapse.http.federation_client import LegacyJsonSendParser
 from relapse.http.types import QueryParams
 from relapse.logging.opentracing import RelapseTags, log_kv, set_tag, tag_args, trace
 from relapse.types import JsonDict, StrCollection, UserID, get_domain_from_id
@@ -1935,7 +1936,7 @@ class FederationClient(FederationBase):
         output_stream: BinaryIO,
         max_size: int,
         max_timeout_ms: int,
-    ) -> tuple[int, dict[bytes, list[bytes]]]:
+    ) -> tuple[int, httpx.Headers]:
         try:
             path = f"/_matrix/media/v3/download/{destination}/{media_id}"
             return await self.client.get_file(
