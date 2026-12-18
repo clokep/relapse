@@ -41,6 +41,12 @@ class ServerContextFactory(ContextFactory):
         # to negotiate an appropriate version of TLS constrained by the version options
         # set with context.set_options.
         #
+        # Expose the certificate material so txasyncio's asyncio reactor can
+        # convert this factory into a stdlib SSLContext. Use file paths so the
+        # full certificate chain from the file is preserved.
+        self.certificateFileName = config.tls.tls_certificate_file
+        self.privateKeyFileName = config.tls.tls_private_key_file
+
         self._context = SSL.Context(SSL.SSLv23_METHOD)
         self.configure_context(self._context, config)
 
