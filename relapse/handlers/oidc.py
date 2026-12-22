@@ -37,9 +37,6 @@ from pymacaroons.exceptions import (
 )
 from typing_extensions import TypedDict
 
-from twisted.web.client import readBody
-from twisted.web.http_headers import Headers
-
 from relapse.api.errors import RelapseError
 from relapse.config import ConfigError
 from relapse.config.oidc import OidcProviderClientSecretJwtKey, OidcProviderConfig
@@ -47,7 +44,6 @@ from relapse.handlers.sso import MappingException, UserAttributes
 from relapse.http.server import finish_request
 from relapse.http.servlet import parse_string
 from relapse.http.site import RelapseRequest
-from relapse.logging.context import make_deferred_yieldable
 from relapse.types import JsonDict, UserID, map_username_to_mxid_localpart
 from relapse.util import Clock, json_decoder
 from relapse.util.caches.cached_call import RetryOnExceptionCachedCall
@@ -693,9 +689,8 @@ class OidcProvider:
         """
         metadata = await self.load_metadata()
         token_endpoint = metadata.get("token_endpoint")
-        raw_headers: dict[str, str] = {
+        headers: dict[str, str] = {
             "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": self._http_client.user_agent.decode("ascii"),
             "Accept": "application/json",
         }
 
@@ -709,10 +704,9 @@ class OidcProvider:
         body = urlencode(args, True)
 
         # Fill the body/headers with credentials
-        uri, raw_headers, body = self._client_auth.prepare(
-            method="POST", uri=token_endpoint, headers=raw_headers, body=body
+        uri, headers, body = self._client_auth.prepare(
+            method="POST", uri=token_endpoint, headers=headers, body=body
         )
-        headers = Headers({k: [v] for (k, v) in raw_headers.items()})
 
         # Do the actual request
         # We're not using the SimpleHttpClient util methods as we don't want to
@@ -720,23 +714,19 @@ class OidcProvider:
         response = await self._http_client.request(
             method="POST",
             uri=uri,
-            data=body.encode("utf-8"),
+            content=body.encode("utf-8"),
             headers=headers,
         )
 
         # This is used in multiple error messages below
-        status = "{code} {phrase}".format(
-            code=response.code, phrase=response.phrase.decode("utf-8")
-        )
+        status = f"{response.status_code} {response.reason_phrase}"
 
-        resp_body = await make_deferred_yieldable(readBody(response))
-
-        if response.code >= 500:
+        if response.status_code >= 500:
             # In case of a server error, we should first try to decode the body
             # and check for an error field. If not, we respond with a generic
             # error message.
             try:
-                resp = json_decoder.decode(resp_body.decode("utf-8"))
+                resp = response.json()
                 error = resp["error"]
                 description = resp.get("error_description", error)
             except (ValueError, KeyError):
@@ -753,14 +743,14 @@ class OidcProvider:
 
         # Since it is a not a 5xx code, body should be a valid JSON. It will
         # raise if not.
-        resp = json_decoder.decode(resp_body.decode("utf-8"))
+        resp = response.json()
 
         if "error" in resp:
             error = resp["error"]
             # In case the authorization server responded with an error field,
             # it should be a 4xx code. If not, warn about it but don't do
             # anything special and report the original error message.
-            if response.code < 400:
+            if response.status_code < 400:
                 logger.debug(
                     "Invalid response from the authorization server: "
                     'responded with a "{status}" '
@@ -775,7 +765,7 @@ class OidcProvider:
         # Now, this should not be an error. According to RFC6749 sec 5.1, it
         # should be a 200 code. We're a bit more flexible than that, and will
         # only throw on a 4xx code.
-        if response.code >= 400:
+        if response.status_code >= 400:
             description = (
                 f'Authorization server responded with a "{status}" error '
                 'but did not include an "error" field in its response.'
@@ -802,7 +792,7 @@ class OidcProvider:
 
         resp = await self._http_client.get_json(
             metadata["userinfo_endpoint"],
-            headers={"Authorization": ["Bearer {}".format(token["access_token"])]},
+            headers={"Authorization": f"Bearer {token['access_token']}"},
         )
 
         logger.debug("Retrieved user info from userinfo endpoint: %r", resp)

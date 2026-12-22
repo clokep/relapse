@@ -23,15 +23,18 @@ def main() -> None:
     with open(lockfile_path, "rb") as lockfile:
         lockfile_content = tomli.load(lockfile)
 
-    # Poetry 1.3+ lockfile format:
-    # There's a `files` inline table in each [[package]]
-    packages_to_assets: dict[str, list[dict[str, str]]] = {
-        package["name"]: package["files"] for package in lockfile_content["package"]
-    }
-
     success = True
 
-    for package_name, assets in packages_to_assets.items():
+    # Poetry 1.3+ lockfile format:
+    # There's a `files` inline table in each [[package]]
+    for package in lockfile_content["package"]:
+        package_name = package["name"]
+
+        # Ignore git distributed packages.
+        if "source" in package:
+            continue
+
+        assets = package["files"]
         has_sdist = any(asset["file"].endswith(".tar.gz") for asset in assets)
         if not has_sdist:
             success = False
@@ -48,7 +51,7 @@ def main() -> None:
         sys.exit(1)
 
     print(
-        f"Poetry lockfile OK. {len(packages_to_assets)} locked packages checked.",
+        f"Poetry lockfile OK. {len(lockfile_content['package'])} locked packages checked.",
         file=sys.stderr,
     )
 

@@ -14,12 +14,9 @@
 import logging
 from unittest.mock import AsyncMock, Mock
 
-from netaddr import IPSet
-
 from relapse.api.constants import EventTypes, Membership
 from relapse.events.builder import EventBuilderFactory
 from relapse.handlers.typing import TypingWriterHandler
-from relapse.http.federation.matrix_federation_agent import MatrixFederationAgent
 from relapse.types import UserID, create_requester
 
 from tests.replication._base import BaseMultiWorkerStreamTestCase
@@ -40,13 +37,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
         super().setUp()
 
         reactor, _ = get_clock()
-        self.matrix_federation_agent = MatrixFederationAgent(
-            reactor,
-            tls_client_options_factory=None,
-            user_agent=b"RelapseInTrialTest/0.0.0",
-            ip_allowlist=None,
-            ip_blocklist=IPSet(),
-        )
 
     def test_send_event_single_sender(self) -> None:
         """Test that using a single federation sender worker correctly sends a
@@ -54,7 +44,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
         """
         mock_client = Mock(spec=["put_json"])
         mock_client.put_json = AsyncMock(return_value={})
-        mock_client.agent = self.matrix_federation_agent
         self.make_worker_hs(
             "relapse.app.generic_worker",
             {
@@ -85,7 +74,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
         """
         mock_client1 = Mock(spec=["put_json"])
         mock_client1.put_json = AsyncMock(return_value={})
-        mock_client1.agent = self.matrix_federation_agent
         self.make_worker_hs(
             "relapse.app.generic_worker",
             {
@@ -100,7 +88,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
 
         mock_client2 = Mock(spec=["put_json"])
         mock_client2.put_json = AsyncMock(return_value={})
-        mock_client2.agent = self.matrix_federation_agent
         self.make_worker_hs(
             "relapse.app.generic_worker",
             {
@@ -154,7 +141,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
         """
         mock_client1 = Mock(spec=["put_json"])
         mock_client1.put_json = AsyncMock(return_value={})
-        mock_client1.agent = self.matrix_federation_agent
         self.make_worker_hs(
             "relapse.app.generic_worker",
             {
@@ -169,7 +155,6 @@ class FederationSenderTestCase(BaseMultiWorkerStreamTestCase):
 
         mock_client2 = Mock(spec=["put_json"])
         mock_client2.put_json = AsyncMock(return_value={})
-        mock_client2.agent = self.matrix_federation_agent
         self.make_worker_hs(
             "relapse.app.generic_worker",
             {

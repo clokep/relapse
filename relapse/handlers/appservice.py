@@ -722,7 +722,7 @@ class ApplicationServicesHandler:
         return None
 
     async def query_3pe(
-        self, kind: str, protocol: str, fields: dict[bytes, list[bytes]]
+        self, kind: str, protocol: str, fields: dict[str, str]
     ) -> list[JsonDict]:
         services = self._get_services_for_3pn(protocol)
 

@@ -19,8 +19,8 @@ from typing import Any
 from typing_extensions import Protocol
 
 from twisted.internet import defer, reactor
-from twisted.internet.base import ReactorBase
 from twisted.internet.defer import CancelledError, Deferred
+from twisted.internet.interfaces import IReactorTime
 
 from relapse.logging.context import LoggingContext, current_context
 from relapse.util.async_helpers import Linearizer
@@ -92,9 +92,9 @@ class LinearizerTestCase(unittest.TestCase):
 
     def _pump(self) -> None:
         """Pump the reactor to advance `Linearizer`s."""
-        assert isinstance(reactor, ReactorBase)
+        assert IReactorTime.providedBy(reactor)
         while reactor.getDelayedCalls():
-            reactor.runUntilCurrent()
+            reactor.iterate(0)
 
     def test_linearizer(self) -> None:
         """Tests that a task is queued up behind an earlier task."""

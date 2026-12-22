@@ -1149,39 +1149,6 @@ Example configuration:
 federation_verify_certificates: false
 ```
 ---
-### `federation_client_minimum_tls_version`
-
-The minimum TLS version that will be used for outbound federation requests.
-
-Defaults to `"1"`. Configurable to `"1"`, `"1.1"`, `"1.2"`, or `"1.3"`. Note
-that setting this value higher than `"1.2"` will prevent federation to most
-of the public Matrix network: only configure it to `"1.3"` if you have an
-entirely private federation setup and you can ensure TLS 1.3 support.
-
-Example configuration:
-```yaml
-federation_client_minimum_tls_version: "1.2"
-```
----
-### `federation_certificate_verification_whitelist`
-
-Skip federation certificate verification on a given whitelist
-of domains.
-
-This setting should only be used in very specific cases, such as
-federation over Tor hidden services and similar. For private networks
-of homeservers, you likely want to use a private CA instead.
-
-Only effective if `federation_verify_certificates` is `true`.
-
-Example configuration:
-```yaml
-federation_certificate_verification_whitelist:
-  - lon.example.com
-  - "*.domain.com"
-  - "*.onion"
-```
----
 ### `federation_custom_ca_list`
 
 List of custom certificate authorities for federation traffic.

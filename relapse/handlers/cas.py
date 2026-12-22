@@ -18,8 +18,6 @@ from xml.etree import ElementTree as ET
 
 import attr
 
-from twisted.web.client import PartialDownloadError
-
 from relapse.api.errors import HttpResponseException
 from relapse.handlers.sso import MappingException, UserAttributes
 from relapse.http.site import RelapseRequest
@@ -130,13 +128,6 @@ class CasHandler:
         }
         try:
             body = await self._http_client.get_raw(uri, args)
-        except PartialDownloadError as pde:
-            # Twisted raises this error if the connection is closed,
-            # even if that's being used old-http style to signal end-of-data
-            # Assertion is for mypy's benefit. Error.response is Optional[bytes],
-            # but a PartialDownloadError should always have a non-None response.
-            assert pde.response is not None
-            body = pde.response
         except HttpResponseException as e:
             description = (
                 f'Authorization server responded with a "{e.code}" error '

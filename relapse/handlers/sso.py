@@ -798,7 +798,7 @@ class SsoHandler:
 
             # store it in media repository
             avatar_mxc_url = await self._media_repo.create_content(
-                media_type=headers[b"Content-Type"][0].decode("utf-8"),
+                media_type=headers.get("Content-Type"),
                 upload_name=upload_name,
                 content=picture,
                 content_length=content_length,

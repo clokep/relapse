@@ -9,28 +9,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from typing import BinaryIO
 from unittest.mock import Mock
 
+import httpx
+
 from twisted.internet.testing import MemoryReactor
-from twisted.web.http_headers import Headers
 
 from relapse.api.errors import Codes, RelapseError
-from relapse.http.client import RawHeaders
 from relapse.server import HomeServer
 from relapse.util import Clock
 
 from tests import unittest
-from tests.test_utils import SMALL_PNG, FakeResponse
+from tests.test_utils import SMALL_PNG
 
 
 class TestSSOHandler(unittest.HomeserverTestCase):
     def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
         self.http_client = Mock(spec=["get_file"])
         self.http_client.get_file.side_effect = mock_get_file
-        self.http_client.user_agent = b"Relapse Test"
+        self.http_client.user_agent = "Relapse Test"
         hs = self.setup_test_homeserver(
             proxied_blocklisted_http_client=self.http_client
         )
@@ -111,17 +111,18 @@ async def mock_get_file(
     url: str,
     output_stream: BinaryIO,
     max_size: int | None = None,
-    headers: RawHeaders | None = None,
+    headers: Mapping[str, str] | httpx.Headers | None = None,
     is_allowed_content_type: Callable[[str], bool] | None = None,
-) -> tuple[int, dict[bytes, list[bytes]], str, int]:
-    fake_response = FakeResponse(code=404)
+) -> tuple[int, httpx.Headers, str, int]:
+    fake_response = httpx.Response(status_code=404)
     if url == "http://my.server/me.png":
-        fake_response = FakeResponse(
-            code=200,
-            headers=Headers(
-                {"Content-Type": ["image/png"], "Content-Length": [str(len(SMALL_PNG))]}
-            ),
-            body=SMALL_PNG,
+        fake_response = httpx.Response(
+            status_code=200,
+            headers={
+                "Content-Type": "image/png",
+                "Content-Length": str(len(SMALL_PNG)),
+            },
+            content=SMALL_PNG,
         )
 
     if max_size is not None and max_size < len(SMALL_PNG):
@@ -141,6 +142,6 @@ async def mock_get_file(
             ),
         )
 
-    output_stream.write(fake_response.body)
+    output_stream.write(fake_response.content)
 
-    return len(SMALL_PNG), {b"Content-Type": [b"image/png"]}, "", 200
+    return len(SMALL_PNG), fake_response.headers, "", 200

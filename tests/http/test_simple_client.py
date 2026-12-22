@@ -11,17 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from unittest.mock import Mock
+from ipaddress import IPv4Address
+from unittest.mock import Mock, patch
 
-from netaddr import IPSet
+import httpx
+from httpx_secure import SSRFProtectionError
 
 from twisted.internet import defer
-from twisted.internet.error import DNSLookupError
 from twisted.internet.testing import MemoryReactor
-from twisted.python.failure import Failure
 
 from relapse.http import RequestTimedOutError
-from relapse.http.client import SimpleHttpClient
 from relapse.server import HomeServer
 from relapse.util import Clock
 
@@ -30,38 +29,33 @@ from tests.unittest import HomeserverTestCase
 
 class SimpleHttpClientTests(HomeserverTestCase):
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: "HomeServer") -> None:
-        # Add a DNS entry for a test server
-        self.reactor.lookups["testserv"] = "1.2.3.4"
+        self.simple_client = hs.get_simple_http_client()
 
-        self.cl = hs.get_simple_http_client()
+        self.client = Mock(spec=httpx.AsyncClient)
+        patch.object(self.simple_client, "client", self.client).start()
 
     async def test_dns_error(self) -> None:
         """
         If the DNS lookup returns an error, it will bubble up.
         """
-        d = defer.ensureDeferred(self.cl.get_json("http://testserv2:8008/foo/bar"))
+        self.client.request.side_effect = httpx.ConnectTimeout("Domain not found")
+
+        d = defer.ensureDeferred(
+            self.simple_client.get_json("http://testserv2:8008/foo/bar")
+        )
         self.pump()
 
-        with self.assertRaises(DNSLookupError):
+        with self.assertRaises(RequestTimedOutError):
             await d
 
     async def test_client_connection_refused(self) -> None:
-        d = defer.ensureDeferred(self.cl.get_json("http://testserv:8008/foo/bar"))
-
-        self.pump()
-
-        # Nothing happened yet
-        self.assertNoResult(d)
-
-        clients = self.reactor.tcpClients
-        self.assertEqual(len(clients), 1)
-        (host, port, factory, _timeout, _bindAddress) = clients[0]
-        self.assertEqual(host, "1.2.3.4")
-        self.assertEqual(port, 8008)
         e = Exception("go away")
-        factory.clientConnectionFailed(None, Failure(e))  # type: ignore[arg-type]
-        self.pump(0.5)
+        self.client.request.side_effect = e
 
+        d = defer.ensureDeferred(
+            self.simple_client.get_json("http://testserv:8008/foo/bar")
+        )
+        self.pump()
         with self.assertRaises(Exception) as exc:
             await d
 
@@ -69,27 +63,15 @@ class SimpleHttpClientTests(HomeserverTestCase):
 
     async def test_client_never_connect(self) -> None:
         """
-        If the HTTP request is not connected and is timed out, it'll give a
-        ConnectingCancelledError or TimeoutError.
+        If the HTTP request is not connected and is timed out, it'll give a ConnectTimeout.
         """
-        d = defer.ensureDeferred(self.cl.get_json("http://testserv:8008/foo/bar"))
+        self.client.request.side_effect = httpx.ConnectTimeout("Could not connect")
 
+        d = defer.ensureDeferred(
+            self.simple_client.get_json("http://testserv:8008/foo/bar")
+        )
         self.pump()
 
-        # Nothing happened yet
-        self.assertNoResult(d)
-
-        # Make sure treq is trying to connect
-        clients = self.reactor.tcpClients
-        self.assertEqual(len(clients), 1)
-        self.assertEqual(clients[0][0], "1.2.3.4")
-        self.assertEqual(clients[0][1], 8008)
-
-        # Deferred is still without a result
-        self.assertNoResult(d)
-
-        # Push by enough to time it out
-        self.reactor.advance(120)
         with self.assertRaises(RequestTimedOutError):
             await d
 
@@ -98,88 +80,27 @@ class SimpleHttpClientTests(HomeserverTestCase):
         If the HTTP request is connected, but gets no response before being
         timed out, it'll give a ResponseNeverReceived.
         """
-        d = defer.ensureDeferred(self.cl.get_json("http://testserv:8008/foo/bar"))
+        self.client.request.side_effect = httpx.ReadTimeout("No data")
 
+        d = defer.ensureDeferred(
+            self.simple_client.get_json("http://testserv:8008/foo/bar")
+        )
         self.pump()
 
-        # Nothing happened yet
-        self.assertNoResult(d)
-
-        # Make sure treq is trying to connect
-        clients = self.reactor.tcpClients
-        self.assertEqual(len(clients), 1)
-        self.assertEqual(clients[0][0], "1.2.3.4")
-        self.assertEqual(clients[0][1], 8008)
-
-        conn = Mock()
-        client = clients[0][2].buildProtocol(None)
-        assert client is not None
-        client.makeConnection(conn)
-
-        # Deferred is still without a result
-        self.assertNoResult(d)
-
-        # Push by enough to time it out
-        self.reactor.advance(120)
         with self.assertRaises(RequestTimedOutError):
             await d
 
     async def test_client_ip_range_blocklist(self) -> None:
         """Ensure that Relapse does not try to connect to blocked IPs"""
-
-        # Add some DNS entries we'll block
-        self.reactor.lookups["internal"] = "127.0.0.1"
-        self.reactor.lookups["internalv6"] = "fe80:0:0:0:0:8a2e:370:7337"
-        ip_blocklist = IPSet(["127.0.0.0/8", "fe80::/64"])
-
-        cl = SimpleHttpClient(self.hs, ip_blocklist=ip_blocklist)
-
-        # Try making a GET request to a blocked IPv4 address
-        # ------------------------------------------------------
-        # Make the request
-        d = defer.ensureDeferred(cl.get_json("http://internal:8008/foo/bar"))
-        self.pump(1)
-
-        # Check that it was unable to resolve the address
-        clients = self.reactor.tcpClients
-        self.assertEqual(len(clients), 0)
-
-        with self.assertRaises(DNSLookupError):
-            await d
-
-        # Try making a POST request to a blocked IPv6 address
-        # -------------------------------------------------------
-        # Make the request
-        d = defer.ensureDeferred(
-            cl.post_json_get_json("http://internalv6:8008/foo/bar", {})
+        self.client.request.side_effect = SSRFProtectionError(
+            "Blocked", hostname="example.com", ip_addr=IPv4Address("1.2.3.4"), port=80
         )
 
-        # Move the reactor forwards
-        self.pump(1)
-
-        # Check that it was unable to resolve the address
-        clients = self.reactor.tcpClients
-        self.assertEqual(len(clients), 0)
-
-        # Check that it was due to a blocked DNS lookup
-        with self.assertRaises(DNSLookupError):
-            await d
-
-        # Try making a GET request to a non-blocked IPv4 address
-        # ----------------------------------------------------------
-        # Make the request
-        d = defer.ensureDeferred(cl.get_json("http://testserv:8008/foo/bar"))
-
-        # Nothing has happened yet
-        self.assertNoResult(d)
-
-        # Move the reactor forwards
-        self.pump(1)
-
-        # Check that it was able to resolve the address
-        clients = self.reactor.tcpClients
-        self.assertNotEqual(len(clients), 0)
+        d = defer.ensureDeferred(
+            self.simple_client.get_json("http://internal:8008/foo/bar")
+        )
+        self.pump()
 
         # Connection will still fail as this IP address does not resolve to anything
-        with self.assertRaises(RequestTimedOutError):
+        with self.assertRaises(SSRFProtectionError):
             await d

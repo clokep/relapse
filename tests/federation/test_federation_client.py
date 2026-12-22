@@ -14,7 +14,8 @@
 
 from unittest import mock
 
-import twisted.web.client
+import httpx
+
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
@@ -23,7 +24,7 @@ from relapse.events import EventBase
 from relapse.server import HomeServer
 from relapse.util import Clock
 
-from tests.test_utils import FakeResponse, event_injection
+from tests.test_utils import event_injection
 from tests.unittest import FederatingHomeserverTestCase
 
 
@@ -33,10 +34,9 @@ class FederationClientTest(FederatingHomeserverTestCase):
     ) -> None:
         super().prepare(reactor, clock, homeserver)
 
-        # mock out the Agent used by the federation client, which is easier than
-        # catching the HTTPS connection and do the TLS stuff.
-        self._mock_agent = mock.create_autospec(twisted.web.client.Agent, spec_set=True)
-        homeserver.get_federation_http_client().agent = self._mock_agent
+        # mock out the client used by the federation client.
+        self._mock_client = mock.create_autospec(httpx.Client, spec_set=True)
+        homeserver.get_federation_http_client().client = self._mock_client
 
         # Move clock up to somewhat realistic time so the PDU destination retry
         # works (`now` needs to be larger than `0 + PDU_RETRY_TIME_MS`).
@@ -87,9 +87,10 @@ class FederationClientTest(FederatingHomeserverTestCase):
         )
 
         # mock up the response, and have the agent return it
-        self._mock_agent.request.side_effect = lambda *args, **kwargs: defer.succeed(
-            FakeResponse.json(
-                payload={
+        self._mock_client.request.side_effect = lambda *args, **kwargs: defer.succeed(
+            httpx.Response(
+                200,
+                json={
                     "pdus": [
                         create_event_dict,
                         member_event_dict,
@@ -99,7 +100,7 @@ class FederationClientTest(FederatingHomeserverTestCase):
                         create_event_dict,
                         member_event_dict,
                     ],
-                }
+                },
             )
         )
 
@@ -114,11 +115,13 @@ class FederationClientTest(FederatingHomeserverTestCase):
         )
 
         # check the right call got made to the agent
-        self._mock_agent.request.assert_called_once_with(
-            b"GET",
-            b"matrix-federation://yet.another.server/_matrix/federation/v1/state/%21room_id?event_id=event_id",
+        self._mock_client.request.assert_called_once_with(
+            "GET",
+            "matrix-federation://yet.another.server/_matrix/federation/v1/state/%21room_id?event_id=event_id",
             headers=mock.ANY,
-            bodyProducer=None,
+            content=None,
+            follow_redirects=False,
+            timeout=mock.ANY,
         )
 
         # ... and that the response is correct.
@@ -136,6 +139,11 @@ class FederationClientTest(FederatingHomeserverTestCase):
 
     def test_get_pdu_returns_nothing_when_event_does_not_exist(self) -> None:
         """No event should be returned when the event does not exist"""
+
+        self._mock_client.request.side_effect = lambda *args, **kwargs: defer.succeed(
+            httpx.Response(200, json={"pdus": []})
+        )
+
         pulled_pdu_info = self.get_success(
             self.hs.get_federation_client().get_pdu(
                 ["yet.another.server"],
@@ -199,15 +207,16 @@ class FederationClientTest(FederatingHomeserverTestCase):
         )
 
         # mock up the response, and have the agent return it
-        self._mock_agent.request.side_effect = lambda *args, **kwargs: defer.succeed(
-            FakeResponse.json(
-                payload={
+        self._mock_client.request.side_effect = lambda *args, **kwargs: defer.succeed(
+            httpx.Response(
+                status_code=200,
+                json={
                     "origin": "yet.another.server",
                     "origin_server_ts": 900,
                     "pdus": [
                         message_event_dict,
                     ],
-                }
+                },
             )
         )
 
@@ -222,11 +231,13 @@ class FederationClientTest(FederatingHomeserverTestCase):
         remote_pdu = pulled_pdu_info.pdu
 
         # check the right call got made to the agent
-        self._mock_agent.request.assert_called_once_with(
-            b"GET",
-            b"matrix-federation://yet.another.server/_matrix/federation/v1/event/event_id",
+        self._mock_client.request.assert_called_once_with(
+            "GET",
+            "matrix-federation://yet.another.server/_matrix/federation/v1/event/event_id",
             headers=mock.ANY,
-            bodyProducer=None,
+            content=None,
+            follow_redirects=False,
+            timeout=mock.ANY,
         )
 
         self.assertIsNotNone(remote_pdu)
@@ -262,14 +273,15 @@ class FederationClientTest(FederatingHomeserverTestCase):
         )
 
         # We expect an outbound request to /backfill, so stub that out
-        self._mock_agent.request.side_effect = lambda *args, **kwargs: defer.succeed(
-            FakeResponse.json(
-                payload={
+        self._mock_client.request.side_effect = lambda *args, **kwargs: defer.succeed(
+            httpx.Response(
+                status_code=200,
+                json={
                     "origin": "yet.another.server",
                     "origin_server_ts": 900,
                     # Mimic the other server returning our new `pulled_event`
                     "pdus": [pulled_event.get_pdu_json()],
-                }
+                },
             )
         )
 

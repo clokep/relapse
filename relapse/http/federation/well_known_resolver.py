@@ -18,16 +18,13 @@ from collections.abc import Callable
 from io import BytesIO
 
 import attr
+import httpx
 
 from twisted.internet import defer
 from twisted.internet.interfaces import IReactorTime
-from twisted.web.client import RedirectAgent
 from twisted.web.http import stringToDatetime
-from twisted.web.http_headers import Headers
-from twisted.web.iweb import IAgent, IResponse
 
 from relapse.http.client import BodyExceededMaxSize, read_body_with_max_size
-from relapse.logging.context import make_deferred_yieldable
 from relapse.util import Clock, json_decoder
 from relapse.util.caches.ttlcache import TTLCache
 from relapse.util.metrics import Measure
@@ -70,13 +67,8 @@ WELL_KNOWN_RETRY_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
-_well_known_cache: TTLCache[bytes, bytes | None] = TTLCache("well-known")
-_had_valid_well_known_cache: TTLCache[bytes, bool] = TTLCache("had-valid-well-known")
-
-
-@attr.s(slots=True, frozen=True, auto_attribs=True)
-class WellKnownLookupResult:
-    delegated_server: bytes | None
+_well_known_cache: TTLCache[str, str | None] = TTLCache("well-known")
+_had_valid_well_known_cache: TTLCache[str, bool] = TTLCache("had-valid-well-known")
 
 
 class WellKnownResolver:
@@ -85,12 +77,10 @@ class WellKnownResolver:
     def __init__(
         self,
         reactor: IReactorTime,
-        agent: IAgent,
-        user_agent: bytes,
-        well_known_cache: TTLCache[bytes, bytes | None] | None = None,
-        had_well_known_cache: TTLCache[bytes, bool] | None = None,
+        user_agent: str,
+        well_known_cache: TTLCache[str, str | None] | None = None,
+        had_well_known_cache: TTLCache[str, bool] | None = None,
     ):
-        self._reactor = reactor
         self._clock = Clock(reactor)
 
         if well_known_cache is None:
@@ -101,10 +91,11 @@ class WellKnownResolver:
 
         self._well_known_cache = well_known_cache
         self._had_valid_well_known_cache = had_well_known_cache
-        self._well_known_agent = RedirectAgent(agent)
-        self.user_agent = user_agent
+        self._well_known_client = httpx.AsyncClient(
+            headers={"User-Agent": user_agent}, follow_redirects=True
+        )
 
-    async def get_well_known(self, server_name: bytes) -> WellKnownLookupResult:
+    async def get_well_known(self, server_name: str) -> str | None:
         """Attempt to fetch and parse a .well-known file for the given server
 
         Args:
@@ -120,7 +111,7 @@ class WellKnownResolver:
 
             now = self._clock.time()
             if now < expiry - WELL_KNOWN_GRACE_PERIOD_FACTOR * ttl:
-                return WellKnownLookupResult(delegated_server=prev_result)
+                return prev_result
         except KeyError:
             prev_result = None
 
@@ -128,9 +119,6 @@ class WellKnownResolver:
         # requests for the same server in parallel?
         try:
             with Measure(self._clock, "get_well_known"):
-                result: bytes | None
-                cache_period: float
-
                 result, cache_period = await self._fetch_well_known(server_name)
 
         except _FetchWellKnownFailure as e:
@@ -138,7 +126,7 @@ class WellKnownResolver:
                 # This is a temporary failure and we have a still valid cached
                 # result, so lets return that. Hopefully the next time we ask
                 # the remote will be back up again.
-                return WellKnownLookupResult(delegated_server=prev_result)
+                return prev_result
 
             result = None
 
@@ -158,9 +146,9 @@ class WellKnownResolver:
         if cache_period > 0:
             self._well_known_cache.set(server_name, result, cache_period)
 
-        return WellKnownLookupResult(delegated_server=result)
+        return result
 
-    async def _fetch_well_known(self, server_name: bytes) -> tuple[bytes, float]:
+    async def _fetch_well_known(self, server_name: str) -> tuple[str, float]:
         """Actually fetch and parse a .well-known, without checking the cache
 
         Args:
@@ -183,13 +171,13 @@ class WellKnownResolver:
         )
 
         try:
-            if response.code != 200:
-                raise Exception(f"Non-200 response {response.code}")
+            if response.status_code != 200:
+                raise Exception(f"Non-200 response {response.status_code}")
 
             parsed_body = json_decoder.decode(body.decode("utf-8"))
             logger.info("Response from .well-known: %s", parsed_body)
 
-            result = parsed_body["m.server"].encode("ascii")
+            result = parsed_body["m.server"]
         except defer.CancelledError:
             # Bail if we've been cancelled
             raise
@@ -198,7 +186,7 @@ class WellKnownResolver:
             raise _FetchWellKnownFailure(temporary=False)
 
         cache_period = _cache_period_from_headers(
-            response.headers, time_now=self._reactor.seconds
+            response.headers, time_now=time.monotonic
         )
         if cache_period is None:
             cache_period = WELL_KNOWN_DEFAULT_CACHE_PERIOD
@@ -222,8 +210,8 @@ class WellKnownResolver:
         return result, cache_period
 
     async def _make_well_known_request(
-        self, server_name: bytes, retry: bool
-    ) -> tuple[IResponse, bytes]:
+        self, server_name: str, retry: bool
+    ) -> tuple[httpx.Response, bytes]:
         """Make the well known request.
 
         This will retry the request if requested and it fails (with unable
@@ -239,77 +227,66 @@ class WellKnownResolver:
         Returns:
             Returns the response object and body. Response may be a non-200 response.
         """
-        uri = b"https://%s/.well-known/matrix/server" % (server_name,)
-        uri_str = uri.decode("ascii")
-
-        headers = {
-            b"User-Agent": [self.user_agent],
-        }
+        uri = f"https://{server_name}/.well-known/matrix/server"
 
         i = 0
         while True:
             i += 1
 
-            logger.info("Fetching %s", uri_str)
+            logger.info("Fetching %s", uri)
             try:
-                response = await make_deferred_yieldable(
-                    self._well_known_agent.request(
-                        b"GET", uri, headers=Headers(headers)
-                    )
-                )
+                response = await self._well_known_client.request("GET", uri)
+
+                if 500 <= response.status_code < 600:
+                    raise Exception(f"Non-200 response {response.status_code}")
+
                 body_stream = BytesIO()
-                await make_deferred_yieldable(
-                    read_body_with_max_size(response, body_stream, WELL_KNOWN_MAX_SIZE)
+                await read_body_with_max_size(
+                    response, body_stream, WELL_KNOWN_MAX_SIZE
                 )
                 body = body_stream.getvalue()
 
-                if 500 <= response.code < 600:
-                    raise Exception(f"Non-200 response {response.code}")
-
                 return response, body
-            except defer.CancelledError:
-                # Bail if we've been cancelled
-                raise
             except BodyExceededMaxSize:
                 # If the well-known file was too large, do not keep attempting
                 # to download it, but consider it a temporary error.
                 logger.warning(
                     "Requested .well-known file for %s is too large > %r bytes",
-                    server_name.decode("ascii"),
+                    server_name,
                     WELL_KNOWN_MAX_SIZE,
                 )
                 raise _FetchWellKnownFailure(temporary=True)
             except Exception as e:
                 if not retry or i >= WELL_KNOWN_RETRY_ATTEMPTS:
-                    logger.info("Error fetching %s: %s", uri_str, e)
+                    logger.info("Error fetching %s: %s", uri, e)
                     raise _FetchWellKnownFailure(temporary=True)
 
-                logger.info("Error fetching %s: %s. Retrying", uri_str, e)
+                logger.info("Error fetching %s: %s. Retrying", uri, e)
 
             # Sleep briefly in the hopes that they come back up
             await self._clock.sleep(0.5)
 
 
 def _cache_period_from_headers(
-    headers: Headers, time_now: Callable[[], float] = time.time
+    headers: httpx.Headers, time_now: Callable[[], float] = time.time
 ) -> float | None:
     cache_controls = _parse_cache_control(headers)
 
-    if b"no-store" in cache_controls:
+    if "no-store" in cache_controls:
         return 0
 
-    if b"max-age" in cache_controls:
-        max_age = cache_controls[b"max-age"]
+    if "max-age" in cache_controls:
+        max_age = cache_controls["max-age"]
         if max_age:
             try:
                 return int(max_age)
             except ValueError:
                 pass
 
-    expires = headers.getRawHeaders(b"expires")
-    if expires is not None:
+    expires = headers.get_list("expires")
+    if expires:
         try:
-            expires_date = stringToDatetime(expires[-1])
+            expires_date = stringToDatetime(expires[-1].encode())
             return expires_date - time_now()
         except ValueError:
             # RFC7234 says 'A cache recipient MUST interpret invalid date formats,
@@ -320,12 +297,12 @@ def _cache_period_from_headers(
     return None
 
 
-def _parse_cache_control(headers: Headers) -> dict[bytes, bytes | None]:
+def _parse_cache_control(headers: httpx.Headers) -> dict[str, str | None]:
     cache_controls = {}
-    cache_control_headers = headers.getRawHeaders(b"cache-control") or []
+    cache_control_headers = headers.get_list("cache-control") or []
     for hdr in cache_control_headers:
-        for directive in hdr.split(b","):
-            splits = [x.strip() for x in directive.split(b"=", 1)]
+        for directive in hdr.split(","):
+            splits = [x.strip() for x in directive.split("=", 1)]
             k = splits[0].lower()
             v = splits[1] if len(splits) > 1 else None
             cache_controls[k] = v

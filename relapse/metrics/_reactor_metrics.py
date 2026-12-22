@@ -20,9 +20,9 @@ from typing import Any
 
 from prometheus_client import REGISTRY, Histogram, Metric
 from prometheus_client.core import GaugeMetricFamily
+from txasyncio import AsyncioReactor
 
-from twisted.internet import reactor, selectreactor
-from twisted.internet.asyncioreactor import AsyncioSelectorReactor
+from twisted.internet import reactor
 
 from relapse.metrics._types import Collector
 
@@ -31,22 +31,6 @@ try:
 except ImportError:
 
     class KqueueSelector:  # type: ignore[no-redef]
-        pass
-
-
-try:
-    from twisted.internet.epollreactor import EPollReactor
-except ImportError:
-
-    class EPollReactor:  # type: ignore[no-redef]
-        pass
-
-
-try:
-    from twisted.internet.pollreactor import PollReactor
-except ImportError:
-
-    class PollReactor:  # type: ignore[no-redef]
         pass
 
 
@@ -104,7 +88,7 @@ class ObjWrapper:
 
 
 class ReactorLastSeenMetric(Collector):
-    def __init__(self, call_wrapper: CallWrapper):
+    def __init__(self, call_wrapper: CallWrapper) -> None:
         self._call_wrapper = call_wrapper
 
     def collect(self) -> Iterable[Metric]:
@@ -116,45 +100,37 @@ class ReactorLastSeenMetric(Collector):
         yield cm
 
 
-# Twisted has already select a reasonable reactor for us, so assumptions can be
-# made about the shape.
-wrapper = None
+# The AsyncioReactor is required to be used.
+wrapper: CallWrapper | None = None
 try:
-    if isinstance(reactor, (PollReactor, EPollReactor)):
-        reactor._poller = ObjWrapper(reactor._poller, "poll")  # type: ignore[attr-defined]
-        wrapper = reactor._poller._wrapped_method  # type: ignore[attr-defined]
+    assert isinstance(reactor, AsyncioReactor)  # type: ignore[unreachable]
 
-    elif isinstance(reactor, selectreactor.SelectReactor):
-        # Twisted uses a module-level _select function.
-        wrapper = selectreactor._select = CallWrapper(selectreactor._select)
+    # For asyncio look at the underlying asyncio event loop, which will be a
+    # sub-class of BaseEventLoop.
+    asyncio_loop = reactor._loop  # type: ignore[unreachable]
 
-    elif isinstance(reactor, AsyncioSelectorReactor):  # type: ignore[unreachable]
-        # For asyncio look at the underlying asyncio event loop, which will be a
-        # sub-class of BaseEventLoop.
-        asyncio_loop = reactor._asyncioEventloop  # type: ignore[unreachable]
+    # A sub-class of BaseSelector.
+    selector = asyncio_loop._selector  # type: ignore[attr-defined]
 
-        # A sub-class of BaseSelector.
-        selector = asyncio_loop._selector  # type: ignore[attr-defined]
+    if isinstance(selector, SelectSelector):
+        wrapper = selector._select = CallWrapper(selector._select)  # type: ignore[attr-defined]
 
-        if isinstance(selector, SelectSelector):
-            wrapper = selector._select = CallWrapper(selector._select)  # type: ignore[attr-defined]
+    # poll, epoll, and /dev/poll.
+    elif isinstance(selector, _PollLikeSelector):
+        selector._selector = ObjWrapper(selector._selector, "poll")  # type: ignore[attr-defined]
+        wrapper = selector._selector._wrapped_method  # type: ignore[attr-defined]
 
-        # poll, epoll, and /dev/poll.
-        elif isinstance(selector, _PollLikeSelector):
-            selector._selector = ObjWrapper(selector._selector, "poll")  # type: ignore[attr-defined]
-            wrapper = selector._selector._wrapped_method  # type: ignore[attr-defined]
+    elif isinstance(selector, KqueueSelector):
+        selector._selector = ObjWrapper(selector._selector, "control")  # type: ignore[attr-defined]
+        wrapper = selector._selector._wrapped_method  # type: ignore[attr-defined]
 
-        elif isinstance(selector, KqueueSelector):
-            selector._selector = ObjWrapper(selector._selector, "control")  # type: ignore[attr-defined]
-            wrapper = selector._selector._wrapped_method  # type: ignore[attr-defined]
-
-        else:
-            # E.g. this does not support the (Windows-only) ProactorEventLoop.
-            logger.warning(
-                "Skipping configuring ReactorLastSeenMetric: unexpected asyncio loop selector: %r via %r",
-                selector,
-                asyncio_loop,
-            )
+    else:
+        # E.g. this does not support the (Windows-only) ProactorEventLoop.
+        logger.warning(
+            "Skipping configuring ReactorLastSeenMetric: unexpected asyncio loop selector: %r via %r",
+            selector,
+            asyncio_loop,
+        )
 except Exception as e:
     logger.warning("Configuring ReactorLastSeenMetric failed: %r", e)
 

@@ -27,6 +27,8 @@ from urllib.parse import urljoin, urlparse, urlsplit
 from urllib.request import urlopen
 
 import attr
+import httpx
+from httpx_secure import SSRFProtectionError
 
 from twisted.internet.defer import Deferred
 from twisted.internet.error import DNSLookupError
@@ -167,7 +169,7 @@ class UrlPreviewer:
         self.store = hs.get_datastores().main
         self.client = SimpleHttpClient(
             hs,
-            treq_args={"browser_like_redirects": True},
+            follow_redirects=True,
             ip_allowlist=hs.config.media.url_preview_ip_range_allowlist,
             ip_blocklist=hs.config.media.url_preview_ip_range_blocklist,
             use_proxy=True,
@@ -449,19 +451,26 @@ class UrlPreviewer:
 
         try:
             logger.debug("Trying to get preview for url '%s'", url)
+
             length, headers, uri, code = await self.client.get_file(
                 url,
                 output_stream=output_stream,
                 max_size=self.max_spider_size,
-                headers={
-                    b"Accept-Language": self.url_preview_accept_language,
-                    # Use a custom user agent for the preview because some sites will only return
-                    # Open Graph metadata to crawler user agents. Omit the Relapse version
-                    # string to avoid leaking information.
-                    b"User-Agent": [
-                        "Relapse (bot; +https://github.com/clokep/relapse)"
-                    ],
-                },
+                headers=httpx.Headers(
+                    [
+                        ("Accept-Language", lang)
+                        for lang in self.url_preview_accept_language
+                    ]
+                    + [
+                        # Use a custom user agent for the preview because some sites will only return
+                        # Open Graph metadata to crawler user agents. Omit the Relapse version
+                        # string to avoid leaking information.
+                        (
+                            "User-Agent",
+                            "Relapse (bot; +https://github.com/clokep/relapse)",
+                        ),
+                    ]
+                ),
                 is_allowed_content_type=_is_previewable,
             )
         except RelapseError:
@@ -469,7 +478,7 @@ class UrlPreviewer:
             # handler will return a RelapseError to the client instead of
             # blank data or a 500.
             raise
-        except DNSLookupError:
+        except (DNSLookupError, SSRFProtectionError):
             # DNS lookup returned no results
             # Note: This will also be the case if one of the resolved IP
             # addresses is blocked.
@@ -488,9 +497,9 @@ class UrlPreviewer:
                 Codes.UNKNOWN,
             )
 
-        if b"Content-Type" in headers:
-            media_type = headers[b"Content-Type"][0].decode("ascii")
-        else:
+        try:
+            media_type = headers["Content-Type"]
+        except KeyError:
             media_type = "application/octet-stream"
 
         download_name = get_filename_from_headers(headers)
@@ -498,7 +507,10 @@ class UrlPreviewer:
         # FIXME: we should calculate a proper expiration based on the
         # Cache-Control and Expire headers.  But for now, assume 1 hour.
         expires = ONE_HOUR
-        etag = headers[b"ETag"][0].decode("ascii") if b"ETag" in headers else None
+        try:
+            etag = headers["ETag"]
+        except KeyError:
+            etag = None
 
         return DownloadResult(
             length, uri, code, media_type, download_name, expires, etag

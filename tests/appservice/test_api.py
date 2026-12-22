@@ -77,17 +77,15 @@ class ApplicationServiceApiTestCase(unittest.HomeserverTestCase):
             headers: Mapping[str | bytes, Sequence[str | bytes]],
         ) -> list[JsonDict]:
             # Ensure the access token is passed as a header.
-            if not headers or not headers.get(b"Authorization"):
+            if not headers or not headers.get("Authorization"):
                 raise RuntimeError("Access token not provided")
             # ... and not as a query param
-            if b"access_token" in args:
+            if "access_token" in args:
                 raise RuntimeError(
                     "Access token should not be passed as a query param."
                 )
 
-            self.assertEqual(
-                headers.get(b"Authorization"), [f"Bearer {TOKEN}".encode()]
-            )
+            self.assertEqual(headers.get("Authorization"), f"Bearer {TOKEN}")
             self.request_url = url
             if url == URL_USER:
                 return SUCCESS_RESULT_USER
@@ -102,14 +100,12 @@ class ApplicationServiceApiTestCase(unittest.HomeserverTestCase):
         self.api.get_json = Mock(side_effect=get_json)  # type: ignore[method-assign]
 
         result = self.get_success(
-            self.api.query_3pe(self.service, "user", PROTOCOL, {b"some": [b"field"]})
+            self.api.query_3pe(self.service, "user", PROTOCOL, {"some": "field"})
         )
         self.assertEqual(self.request_url, URL_USER)
         self.assertEqual(result, SUCCESS_RESULT_USER)
         result = self.get_success(
-            self.api.query_3pe(
-                self.service, "location", PROTOCOL, {b"some": [b"field"]}
-            )
+            self.api.query_3pe(self.service, "location", PROTOCOL, {"some": "field"})
         )
         self.assertEqual(self.request_url, URL_LOCATION)
         self.assertEqual(result, SUCCESS_RESULT_LOCATION)
@@ -151,15 +147,13 @@ class ApplicationServiceApiTestCase(unittest.HomeserverTestCase):
             headers: Mapping[str | bytes, Sequence[str | bytes]] | None = None,
         ) -> list[JsonDict]:
             # Ensure the access token is passed as a both a query param and in the headers.
-            if not args.get(b"access_token"):
+            if not args.get("access_token"):
                 raise RuntimeError("Access token should be provided in query params.")
-            if not headers or not headers.get(b"Authorization"):
+            if not headers or not headers.get("Authorization"):
                 raise RuntimeError("Access token should be provided in auth headers.")
 
-            self.assertEqual(args.get(b"access_token"), TOKEN)
-            self.assertEqual(
-                headers.get(b"Authorization"), [f"Bearer {TOKEN}".encode()]
-            )
+            self.assertEqual(args.get("access_token"), TOKEN)
+            self.assertEqual(headers.get("Authorization"), f"Bearer {TOKEN}")
             self.request_url = url
             if url == URL_USER:
                 return SUCCESS_RESULT_USER
@@ -174,14 +168,12 @@ class ApplicationServiceApiTestCase(unittest.HomeserverTestCase):
         self.api.get_json = Mock(side_effect=get_json)  # type: ignore[method-assign]
 
         result = self.get_success(
-            self.api.query_3pe(self.service, "user", PROTOCOL, {b"some": [b"field"]})
+            self.api.query_3pe(self.service, "user", PROTOCOL, {"some": "field"})
         )
         self.assertEqual(self.request_url, URL_USER)
         self.assertEqual(result, SUCCESS_RESULT_USER)
         result = self.get_success(
-            self.api.query_3pe(
-                self.service, "location", PROTOCOL, {b"some": [b"field"]}
-            )
+            self.api.query_3pe(self.service, "location", PROTOCOL, {"some": "field"})
         )
         self.assertEqual(self.request_url, URL_LOCATION)
         self.assertEqual(result, SUCCESS_RESULT_LOCATION)
@@ -211,12 +203,10 @@ class ApplicationServiceApiTestCase(unittest.HomeserverTestCase):
             headers: Mapping[str | bytes, Sequence[str | bytes]],
         ) -> JsonDict:
             # Ensure the access token is passed as both a header and query arg.
-            if not headers.get(b"Authorization"):
+            if not headers.get("Authorization"):
                 raise RuntimeError("Access token not provided")
 
-            self.assertEqual(
-                headers.get(b"Authorization"), [f"Bearer {TOKEN}".encode()]
-            )
+            self.assertEqual(headers.get("Authorization"), f"Bearer {TOKEN}")
             return RESPONSE
 
         # We assign to a method, which mypy doesn't like.
