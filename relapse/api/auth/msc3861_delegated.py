@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, MutableMapping
+from typing import TYPE_CHECKING, Any, reveal_type
 from urllib.parse import urlencode
 
 from authlib.oauth2 import ClientAuth
-from authlib.oauth2.auth import encode_client_secret_basic, encode_client_secret_post
+from authlib.oauth2.auth import (
+    _RequestParts,
+    encode_client_secret_basic,
+    encode_client_secret_post,
+)
 from authlib.oauth2.rfc7523 import ClientSecretJWT, PrivateKeyJWT, private_key_jwt_sign
 from authlib.oauth2.rfc7662 import IntrospectionToken
 from authlib.oidc.discovery import OpenIDProviderMetadata, get_well_known_url
@@ -67,14 +72,14 @@ def scope_to_list(scope: str) -> list[str]:
     return scope.strip().split(" ")
 
 
-class PrivateKeyJWTWithKid(PrivateKeyJWT):  # type: ignore[misc]
+class PrivateKeyJWTWithKid(PrivateKeyJWT):
     """An implementation of the private_key_jwt client auth method that includes a kid header.
 
     This is needed because some providers (Keycloak) require the kid header to figure
     out which key to use to verify the signature.
     """
 
-    def sign(self, auth: Any, token_endpoint: str) -> bytes:
+    def sign(self, auth: Any, token_endpoint: str) -> str:
         return private_key_jwt_sign(
             auth.client_secret,
             client_id=auth.client_id,
@@ -85,7 +90,7 @@ class PrivateKeyJWTWithKid(PrivateKeyJWT):  # type: ignore[misc]
 
 
 class MSC3861DelegatedAuth(BaseAuth):
-    AUTH_METHODS = {
+    AUTH_METHODS: dict[str, Callable[..., _RequestParts]] = {
         "client_secret_post": encode_client_secret_post,
         "client_secret_basic": encode_client_secret_basic,
         "client_secret_jwt": ClientSecretJWT(),
@@ -154,7 +159,8 @@ class MSC3861DelegatedAuth(BaseAuth):
         """
         metadata = await self._issuer_metadata.get()
         introspection_endpoint = metadata.get("introspection_endpoint")
-        raw_headers: dict[str, str] = {
+        assert isinstance(introspection_endpoint, str)
+        raw_headers: MutableMapping[str, str] = {
             "Content-Type": "application/x-www-form-urlencoded",
             "User-Agent": str(self._http_client.user_agent, "utf-8"),
             "Accept": "application/json",

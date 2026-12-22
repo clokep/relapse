@@ -16,7 +16,8 @@ import binascii
 import inspect
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from collections.abc import MutableMapping
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 from urllib.parse import urlencode, urlparse
 
 import attr
@@ -693,7 +694,8 @@ class OidcProvider:
         """
         metadata = await self.load_metadata()
         token_endpoint = metadata.get("token_endpoint")
-        raw_headers: dict[str, str] = {
+        assert isinstance(token_endpoint, str)
+        raw_headers: MutableMapping[str, str] = {
             "Content-Type": "application/x-www-form-urlencoded",
             "User-Agent": self._http_client.user_agent.decode("ascii"),
             "Accept": "application/json",
@@ -855,6 +857,12 @@ class OidcProvider:
                 claims_params=claims_params,
             )
 
+        # Some providers (notably GitHub, historically) return a non-string
+        # "sub". OIDC requires a string (and newer authlib validates this).
+        sub = claims.get("sub")
+        if type(sub) is int:
+            claims["sub"] = str(sub)
+
         logger.debug("Decoded JWT (%s) %r; validating", claims_cls.__name__, claims)
 
         claims.validate(
@@ -994,12 +1002,14 @@ class OidcProvider:
             )
 
         authorization_endpoint = metadata.get("authorization_endpoint")
+        assert isinstance(authorization_endpoint, str)
+        assert isinstance(self._client_auth.client_id, str)
         return prepare_grant_uri(
             authorization_endpoint,
             client_id=self._client_auth.client_id,
             response_type="code",
             redirect_uri=self._callback_url,
-            scope=self._scopes,
+            scope=cast(list[str], self._scopes),
             state=state,
             nonce=nonce,
             **extra_grant_values,
@@ -1313,7 +1323,8 @@ class OidcProvider:
         #    6. Verify that the Logout Token does not contain a nonce Claim.
         # This is all verified by the LogoutToken claims class, so at this
         # point the `sid` claim exists and is a string.
-        sid: str = claims.get("sid")
+        sid = claims.get("sid")
+        assert isinstance(sid, str)
 
         # If the `sub` claim was included in the logout token, we check that it matches
         # that it matches the right user. We can have cases where the `sub` claim is not
@@ -1339,7 +1350,7 @@ class OidcProvider:
         finish_request(request)
 
 
-class LogoutToken(JWTClaims):  # type: ignore[misc]
+class LogoutToken(JWTClaims):
     """
     Holds and verify claims of a logout token, as per
     https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken
