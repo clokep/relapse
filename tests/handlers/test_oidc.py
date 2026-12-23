@@ -198,6 +198,7 @@ class OidcHandlerTestCase(HomeserverTestCase):
         """Start an authorization request, and get the callback request back."""
         nonce = random_string(10)
         state = random_string(10)
+        assert isinstance(self.provider._client_auth.client_id, str)
 
         code, grant = self.fake_server.start_authorization(
             userinfo=userinfo,

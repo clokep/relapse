@@ -32,7 +32,7 @@ except ImportError:
 
 if TYPE_CHECKING:
     # Only import this if we're type checking, as it might not be installed at runtime.
-    from authlib.jose.rfc7517 import JsonWebKey
+    from authlib.jose.rfc7517 import Key
 
 
 class ClientAuthMethod(enum.Enum):
@@ -44,8 +44,8 @@ class ClientAuthMethod(enum.Enum):
     PRIVATE_KEY_JWT = "private_key_jwt"
 
 
-def _parse_jwks(jwks: JsonDict | None) -> Optional["JsonWebKey"]:
-    """A helper function to parse a JWK dict into a JsonWebKey."""
+def _parse_jwks(jwks: JsonDict | None) -> Optional["Key"]:
+    """A helper function to parse a JWK dict into a Key."""
 
     if jwks is None:
         return None
@@ -98,7 +98,7 @@ class MSC3861:
     when using any of the client_secret_* client auth methods.
     """
 
-    jwk: Optional["JsonWebKey"] = attr.ib(default=None, converter=_parse_jwks)
+    jwk: Optional["Key"] = attr.ib(default=None, converter=_parse_jwks)
     """
     The JWKS to use when calling the introspection endpoint,
     when using the private_key_jwt client auth method.
