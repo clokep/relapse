@@ -13,7 +13,7 @@
 # limitations under the License.
 import logging
 from collections.abc import Callable, MutableMapping
-from typing import TYPE_CHECKING, Any, reveal_type
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from authlib.oauth2 import ClientAuth
